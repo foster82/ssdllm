@@ -1802,3 +1802,251 @@ fn dense_gate_up_swiglu_q8_0(
         dense_hb_out[row] = (g / (1.0 + exp(-g))) * u;
     }
 }
+
+// =============================================================================
+// v0.5 — Coalesced SoA Q5_K Matrix-Vector & Batched MatMul (Unlocks Q5_K_M/S!)
+// =============================================================================
+// Memory layout in `mv_w`:
+//   Region 1 [0 .. out_dim * n_blocks)                     : u32 packed f16 (d, -min)
+//   Region 2 [out_dim * n_blocks .. out_dim * n_blocks * 2): u32 32-bit high-bit mask
+//   Region 3 [out_dim * n_blocks * 2 .. out_dim * n_blocks * 6): u32 packed 4-bit nibbles
+@compute @workgroup_size(64)
+fn q5_k_matvec(
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(local_invocation_id) lid_v: vec3<u32>,
+) {
+    let row = wid.x;
+    let lid = lid_v.x;
+    if (row >= mv_params.out_dim) {
+        return;
+    }
+
+    let n_blocks = mv_params.n_blocks;
+    let n_words = n_blocks * 4u;
+    let row_scale_base = row * n_blocks;
+    let row_qh_base = mv_params.out_dim * n_blocks + row * n_blocks;
+    let row_quant_base = mv_params.out_dim * n_blocks * 2u + row * n_words;
+
+    var acc: f32 = 0.0;
+    let ones = vec4<f32>(1.0, 1.0, 1.0, 1.0);
+    for (var w = lid; w < n_words; w += 64u) {
+        let b = w >> 2u;
+        let sub = w & 3u;
+        let packed = mv_w[row_quant_base + w];
+        let qh = mv_w[row_qh_base + b];
+        let dm = unpack2x16float(mv_w[row_scale_base + b]);
+        let sh = sub * 4u;
+
+        let lo = vec4<f32>(
+            f32((packed & 0xFu) | (((qh >> (sh + 0u)) & 1u) << 4u)),
+            f32(((packed >> 8u) & 0xFu) | (((qh >> (sh + 1u)) & 1u) << 4u)),
+            f32(((packed >> 16u) & 0xFu) | (((qh >> (sh + 2u)) & 1u) << 4u)),
+            f32(((packed >> 24u) & 0xFu) | (((qh >> (sh + 3u)) & 1u) << 4u)),
+        );
+        let hi = vec4<f32>(
+            f32(((packed >> 4u) & 0xFu) | (((qh >> (16u + sh + 0u)) & 1u) << 4u)),
+            f32(((packed >> 12u) & 0xFu) | (((qh >> (16u + sh + 1u)) & 1u) << 4u)),
+            f32(((packed >> 20u) & 0xFu) | (((qh >> (16u + sh + 2u)) & 1u) << 4u)),
+            f32(((packed >> 28u) & 0xFu) | (((qh >> (16u + sh + 3u)) & 1u) << 4u)),
+        );
+
+        let x_lo = mv_x[b * 8u + sub];
+        let x_hi = mv_x[b * 8u + 4u + sub];
+        acc += (dot(lo, x_lo) + dot(hi, x_hi)) * dm.x + (dot(ones, x_lo) + dot(ones, x_hi)) * dm.y;
+    }
+
+    mv_shared[lid] = acc;
+    workgroupBarrier();
+    if (lid < 32u) { mv_shared[lid] += mv_shared[lid + 32u]; }
+    workgroupBarrier();
+    if (lid < 16u) { mv_shared[lid] += mv_shared[lid + 16u]; }
+    workgroupBarrier();
+    if (lid < 8u)  { mv_shared[lid] += mv_shared[lid + 8u]; }
+    workgroupBarrier();
+    if (lid < 4u)  { mv_shared[lid] += mv_shared[lid + 4u]; }
+    workgroupBarrier();
+    if (lid < 2u)  { mv_shared[lid] += mv_shared[lid + 2u]; }
+    workgroupBarrier();
+    if (lid == 0u) {
+        mv_out[row] = mv_shared[0] + mv_shared[1];
+    }
+}
+
+@compute @workgroup_size(128)
+fn q5_k_matmul_batch(
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(local_invocation_id) lid_v: vec3<u32>,
+) {
+    let row = wid.x;
+    let lid = lid_v.x;
+    if (row >= mv_params.out_dim) {
+        return;
+    }
+
+    let bs = batch_pos._p0;
+    let n_blocks = mv_params.n_blocks;
+    let n_words = n_blocks * 4u;
+    let x_stride = n_blocks * 8u;
+    let row_scale_base = row * n_blocks;
+    let row_qh_base = mv_params.out_dim * n_blocks + row * n_blocks;
+    let row_quant_base = mv_params.out_dim * n_blocks * 2u + row * n_words;
+
+    var acc = array<f32, 8>(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+    let ones = vec4<f32>(1.0, 1.0, 1.0, 1.0);
+    for (var w = lid; w < n_words; w += 128u) {
+        let b = w >> 2u;
+        let sub = w & 3u;
+        let packed = mv_w[row_quant_base + w];
+        let qh = mv_w[row_qh_base + b];
+        let dm = unpack2x16float(mv_w[row_scale_base + b]);
+        let sh = sub * 4u;
+
+        let lo = vec4<f32>(
+            f32((packed & 0xFu) | (((qh >> (sh + 0u)) & 1u) << 4u)),
+            f32(((packed >> 8u) & 0xFu) | (((qh >> (sh + 1u)) & 1u) << 4u)),
+            f32(((packed >> 16u) & 0xFu) | (((qh >> (sh + 2u)) & 1u) << 4u)),
+            f32(((packed >> 24u) & 0xFu) | (((qh >> (sh + 3u)) & 1u) << 4u)),
+        ) * dm.x + ones * dm.y;
+        let hi = vec4<f32>(
+            f32(((packed >> 4u) & 0xFu) | (((qh >> (16u + sh + 0u)) & 1u) << 4u)),
+            f32(((packed >> 12u) & 0xFu) | (((qh >> (16u + sh + 1u)) & 1u) << 4u)),
+            f32(((packed >> 20u) & 0xFu) | (((qh >> (16u + sh + 2u)) & 1u) << 4u)),
+            f32(((packed >> 28u) & 0xFu) | (((qh >> (16u + sh + 3u)) & 1u) << 4u)),
+        ) * dm.x + ones * dm.y;
+
+        let x_lo_off = b * 8u + sub;
+        let x_hi_off = x_lo_off + 4u;
+        for (var t = 0u; t < bs; t += 1u) {
+            let tb = t * x_stride;
+            acc[t] += dot(lo, mv_x[tb + x_lo_off]) + dot(hi, mv_x[tb + x_hi_off]);
+        }
+    }
+
+    for (var t = 0u; t < bs; t += 1u) {
+        mv_shared[lid] = acc[t];
+        workgroupBarrier();
+        if (lid < 64u) { mv_shared[lid] += mv_shared[lid + 64u]; }
+        workgroupBarrier();
+        if (lid < 32u) { mv_shared[lid] += mv_shared[lid + 32u]; }
+        workgroupBarrier();
+        if (lid < 16u) { mv_shared[lid] += mv_shared[lid + 16u]; }
+        workgroupBarrier();
+        if (lid < 8u)  { mv_shared[lid] += mv_shared[lid + 8u]; }
+        workgroupBarrier();
+        if (lid < 4u)  { mv_shared[lid] += mv_shared[lid + 4u]; }
+        workgroupBarrier();
+        if (lid < 2u)  { mv_shared[lid] += mv_shared[lid + 2u]; }
+        workgroupBarrier();
+        if (lid == 0u) {
+            mv_out[t * mv_params.out_dim + row] = mv_shared[0] + mv_shared[1];
+        }
+        workgroupBarrier();
+    }
+}
+
+// Fused Q4_0 Gate + Up + SwiGLU for Dynamic 3-Tier VRAM MoE Slots (Qwen3-30B-A3B!)
+// Replaces 3 dispatches per expert (gate + up + swiglu) with ONE dispatch (saves 768 dispatches/tok!).
+@compute @workgroup_size(64)
+fn dense_gate_up_swiglu_q4_0(
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(local_invocation_id) lid_v: vec3<u32>,
+) {
+    let row = wid.x;
+    let lid = lid_v.x;
+    if (row >= mv_params.out_dim) {
+        return;
+    }
+
+    let n_blocks = mv_params.n_blocks;
+    let n_words = n_blocks * 4u;
+    let row_scale_words = n_blocks >> 1u;
+    let row_scale_base = row * row_scale_words;
+    let row_quant_base = mv_params.out_dim * row_scale_words + row * n_words;
+
+    var acc_g: f32 = 0.0;
+    var acc_u: f32 = 0.0;
+    for (var w = lid; w < n_words; w += 64u) {
+        let b = w >> 2u;
+        let sub = w & 3u;
+        let x_lo = mv_x[b * 8u + sub];
+        let x_hi = mv_x[b * 8u + 4u + sub];
+
+        let pg = f_w_gate[row_quant_base + w];
+        let sg_pair = unpack2x16float(f_w_gate[row_scale_base + (b >> 1u)]);
+        let sg = select(sg_pair.x, sg_pair.y, (b & 1u) != 0u);
+        let lg = vec4<f32>(
+            f32((pg & 0xFu)) - 8.0,
+            f32(((pg >> 8u) & 0xFu)) - 8.0,
+            f32(((pg >> 16u) & 0xFu)) - 8.0,
+            f32(((pg >> 24u) & 0xFu)) - 8.0,
+        );
+        let hg = vec4<f32>(
+            f32(((pg >> 4u) & 0xFu)) - 8.0,
+            f32(((pg >> 12u) & 0xFu)) - 8.0,
+            f32(((pg >> 20u) & 0xFu)) - 8.0,
+            f32(((pg >> 28u) & 0xFu)) - 8.0,
+        );
+        acc_g += (dot(lg, x_lo) + dot(hg, x_hi)) * sg;
+
+        let pu = f_w_up[row_quant_base + w];
+        let su_pair = unpack2x16float(f_w_up[row_scale_base + (b >> 1u)]);
+        let su = select(su_pair.x, su_pair.y, (b & 1u) != 0u);
+        let lu = vec4<f32>(
+            f32((pu & 0xFu)) - 8.0,
+            f32(((pu >> 8u) & 0xFu)) - 8.0,
+            f32(((pu >> 16u) & 0xFu)) - 8.0,
+            f32(((pu >> 24u) & 0xFu)) - 8.0,
+        );
+        let hu = vec4<f32>(
+            f32(((pu >> 4u) & 0xFu)) - 8.0,
+            f32(((pu >> 12u) & 0xFu)) - 8.0,
+            f32(((pu >> 20u) & 0xFu)) - 8.0,
+            f32(((pu >> 28u) & 0xFu)) - 8.0,
+        );
+        acc_u += (dot(lu, x_lo) + dot(hu, x_hi)) * su;
+    }
+
+    f_sg[lid] = acc_g;
+    f_su[lid] = acc_u;
+    workgroupBarrier();
+    if (lid < 32u) { f_sg[lid] += f_sg[lid + 32u]; f_su[lid] += f_su[lid + 32u]; }
+    workgroupBarrier();
+    if (lid < 16u) { f_sg[lid] += f_sg[lid + 16u]; f_su[lid] += f_su[lid + 16u]; }
+    workgroupBarrier();
+    if (lid < 8u)  { f_sg[lid] += f_sg[lid + 8u];  f_su[lid] += f_su[lid + 8u];  }
+    workgroupBarrier();
+    if (lid < 4u)  { f_sg[lid] += f_sg[lid + 4u];  f_su[lid] += f_su[lid + 4u];  }
+    workgroupBarrier();
+    if (lid < 2u)  { f_sg[lid] += f_sg[lid + 2u];  f_su[lid] += f_su[lid + 2u];  }
+    workgroupBarrier();
+    if (lid == 0u) {
+        let g = f_sg[0] + f_sg[1];
+        let u = f_su[0] + f_su[1];
+        dense_hb_out[row] = (g / (1.0 + exp(-g))) * u;
+    }
+}
+
+// GeGLU activation for Gemma / Gemma 2: `gelu_tanh(gate) * up`
+@compute @workgroup_size(256)
+fn geglu(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    if (i < vec_params.len) {
+        let g = vec_a[i];
+        let gelu = 0.5 * g * (1.0 + tanh(0.7978845608 * (g + 0.044715 * g * g * g)));
+        vec_a[i] = gelu * vec_b[i];
+    }
+}
+
+@compute @workgroup_size(256)
+fn geglu_batch(
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(local_invocation_id) lid_v: vec3<u32>,
+) {
+    let i = wid.x * 256u + lid_v.x;
+    if (i < vec_params.len) {
+        let idx = wid.y * vec_params.len + i;
+        let g = vec_a[idx];
+        let gelu = 0.5 * g * (1.0 + tanh(0.7978845608 * (g + 0.044715 * g * g * g)));
+        vec_a[idx] = gelu * vec_b[idx];
+    }
+}

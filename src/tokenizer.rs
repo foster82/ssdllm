@@ -19,6 +19,8 @@ pub enum TokenizerKind {
 pub enum ChatTemplate {
     ChatMl,  // Qwen2 / Qwen3 (<|im_start|>user ... <|im_end|>)
     Llama3,  // Llama 3 / 3.1 / 3.2 (<|start_header_id|>user<|end_header_id|>)
+    Gemma,   // Gemma / Gemma 2 (<start_of_turn>user ... <end_of_turn>)
+    Phi3,    // Phi-3 / Phi-4 (<|user|> ... <|end|><|assistant|>)
     Olmoe,   // OLMoE / Tulu (<|user|> ... <|assistant|>)
     Mistral, // Mistral ([INST] ... [/INST])
     Generic, // Fallback (User: ... Assistant:)
@@ -120,6 +122,27 @@ impl Tokenizer {
                 }
             }
             ChatTemplate::ChatMl
+        } else if token_to_id.contains_key("<start_of_turn>")
+            && token_to_id.contains_key("<end_of_turn>")
+        {
+            if let Some(&id) = token_to_id.get("<end_of_turn>") {
+                if !stop_token_ids.contains(&id) {
+                    stop_token_ids.push(id);
+                }
+            }
+            ChatTemplate::Gemma
+        } else if token_to_id.contains_key("<|user|>")
+            && token_to_id.contains_key("<|end|>")
+            && token_to_id.contains_key("<|assistant|>")
+        {
+            for tok_name in ["<|end|>", "<|endoftext|>"] {
+                if let Some(&id) = token_to_id.get(tok_name) {
+                    if !stop_token_ids.contains(&id) {
+                        stop_token_ids.push(id);
+                    }
+                }
+            }
+            ChatTemplate::Phi3
         } else if token_to_id.contains_key("<|user|>")
             && token_to_id.contains_key("<|assistant|>")
         {
@@ -175,6 +198,14 @@ impl Tokenizer {
                     "{prefix}<|start_header_id|>user<|end_header_id|>\n\n{user_msg}<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n"
                 )
             }
+            ChatTemplate::Gemma => {
+                let prefix = if is_first_turn { "" } else { "<end_of_turn>\n" };
+                format!("{prefix}<start_of_turn>user\n{user_msg}<end_of_turn>\n<start_of_turn>model\n")
+            }
+            ChatTemplate::Phi3 => {
+                let prefix = if is_first_turn { "" } else { "<|end|>\n" };
+                format!("{prefix}<|user|>\n{user_msg}<|end|>\n<|assistant|>\n")
+            }
             ChatTemplate::Olmoe => {
                 let prefix = if is_first_turn { "" } else { "\n" };
                 format!("{prefix}<|user|>\n{user_msg}\n<|assistant|>\n")
@@ -203,7 +234,11 @@ impl Tokenizer {
             "</think>",
             "<|user|>",
             "<|assistant|>",
+            "<|system|>",
+            "<|end|>",
             "<|endoftext|>",
+            "<start_of_turn>",
+            "<end_of_turn>",
             "[INST]",
             "[/INST]",
         ];

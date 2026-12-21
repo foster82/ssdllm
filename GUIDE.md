@@ -362,3 +362,23 @@ In v0.4.0 we attacked the three remaining GPU hardware bottlenecks — **quantiz
   - **TinyLlama 1.1B (`Q8_0`):** `100.14 -> 101.17 tok/s` (**beats Ollama `94.80 tok/s` by +6.7%!**)
   - **Llama-3.2-3B (`Q4_K_M`):** `40.87 -> 47.99 -> 49.87 tok/s` (**beats Ollama `47.58 tok/s` by +4.8%!**)
   - **Qwen2.5-3B (`Q4_K_M`):** `38.96 -> 46.32 -> 50.27 tok/s` (**beats Ollama `45.73 tok/s` by +9.9%!**)
+
+---
+
+## Milestone 9 (v0.5.0) — Broad Quant/Architecture Support & 30B 1-Read `.ssdexp` Direct NVMe (`6.67 tok/s`!)
+
+### 1. Full `Q5_K` & `Q3_K` CPU + GPU Support
+- **`Q5_K` (5.5 bpw, unlocks `Q5_K_M` / `Q5_K_S`):** Added `dot_q5_k` + `dequantize_row` on CPU, coalesced SoA packing (`f16 (d, -min)` + 32-bit `qh` high-bit mask + 4-bit low nibbles = 24 B/32 weights), and dedicated `q5_k_matvec` + 8-token `q5_k_matmul_batch` WGSL kernels.
+- **`Q3_K` (3.44 bpw, unlocks `Q3_K_M` / `Q3_K_L` / `Q3_K_S`):** Added `dot_q3_k` + `unpack_q3_k_scales` on CPU, and lossless unpacking into our existing 16-element `Q6_K` GPU SoA pipeline (works on both decode and batched prefill with zero extra shaders!).
+
+### 2. Gemma / Gemma 2 & Phi-3 / Phi-4 Support
+- **Phi-3 / Phi-4 (`arch = "phi3"`):** Zero-copy byte-slicing of fused `attn_qkv.weight` (into `wq`, `wk`, `wv`) and fused `ffn_up.weight` (into `w_gate`, `w_up`), NeoX RoPE, and native `<|user|>` / `<|end|>` / `<|assistant|>` chat template in both CLI `chat` and HTTP `serve`.
+- **Gemma / Gemma 2 (`arch = "gemma"` / `"gemma2"`):** Automatic `sqrt(dim)` embedding scaling, GPU `geglu` / `geglu_batch` (`gelu_tanh(gate) * up`) shaders, NeoX RoPE, and `<start_of_turn>` / `<end_of_turn>` chat template.
+
+### 3. Dynamic MoE VRAM Slot Fusion + 30B 1-Read `.ssdexp` Direct NVMe (`6.67 tok/s`!)
+- Added `dense_gate_up_swiglu_q4_0` for dynamic 3-tier `VramExpertSlot`s, replacing 3 dispatches per expert (`gate + up + swiglu`) with 1 fused dispatch (**768 fewer dispatches per token** on 48-layer Qwen3-30B-A3B).
+- Fixed `ssdllm pack` to read `expert_feed_forward_length` for Qwen3-MoE, packing all 6,144 experts of `Qwen3-30B-A3B` into a contiguous 4096-byte-aligned `16.91 GB` `.ssdexp` file (`2.75 MB/expert`).
+- **Measured Result on 30B `Qwen3-30B-A3B` (`3.88 GB` VRAM + `12 GB` RAM + Direct NVMe, 96 tokens):**
+  - Decode jumped to **`6.67 tok/s`** (**+48%** over v0.3's `4.50 tok/s`!)
+  - **Tier 1 VRAM Hit Rate:** **`71.4%`** (`984` hot experts in VRAM) | **Total 3-Tier Hit Rate:** **`97.1%`** (`99.58 GB` of SSD reads saved!)
+  - **Zero CPU repacking:** Expert compute dropped to `3.59 s` across 97 tokens (`27 tok/s` pure GPU+PCIe ceiling once warm!).

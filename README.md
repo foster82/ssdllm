@@ -2,7 +2,7 @@
 
 A from-scratch, zero-framework LLM inference engine in **Rust + WGSL (Vulkan / DX12 / Metal)** built around **3-tier memory (`VRAM -> RAM -> NVMe SSD`)** and **Mixture-of-Experts (MoE) SSD streaming**.
 
-Every component — GGUF parser, SentencePiece & GPT-2 BPE tokenizers, quantized CPU/GPU kernels (`Q8_0`, `Q4_0`, `Q4_1`, `Q4_K`, `Q6_K`), ping-pong Direct-I/O NVMe layer streamer, 3-tier MoE hot-expert cache, custom `.ssdexp` contiguous SSD repacker, interactive chat, and OpenAI-compatible HTTP API — is written from scratch with only **4 crates** (`memmap2`, `rayon`, `wgpu`, `pollster`).
+Every component — GGUF parser, SentencePiece & GPT-2 BPE tokenizers, quantized CPU/GPU kernels (`Q8_0`, `Q4_0`, `Q4_1`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`), ping-pong Direct-I/O NVMe layer streamer, 3-tier MoE hot-expert cache, custom `.ssdexp` contiguous SSD repacker, interactive chat (ChatML, Llama 3, Gemma, Phi-3/4, OLMoE, Mistral), and OpenAI-compatible HTTP API — is written from scratch with only **4 crates** (`memmap2`, `rayon`, `wgpu`, `pollster`).
 
 ## Cross-Platform Hardware Support
 - **GPUs:** NVIDIA, AMD Radeon, Intel Arc/iGPU, and Apple Silicon (`wgpu` compiles WGSL natively to **Vulkan**, **DirectX 12**, and **Metal** — no CUDA Toolkit or ROCm required).
@@ -37,7 +37,7 @@ Tier 3 (NVMe SSD, Direct I/O `FILE_FLAG_NO_BUFFERING`)
 | **TinyLlama 1.1B (`Q8_0`)** | **101.17 tok/s** (`111.2 GB/s`) | 94.80 tok/s | **`ssdllm` wins (+6.7%)!** |
 | **Qwen2.5-3B (`Q4_K_M`)** | **50.27 tok/s** (`96.7 GB/s`, `2.44 GB` VRAM) | 45.73 tok/s | **`ssdllm` wins (+9.9%)!** |
 | **Llama-3.2-3B (`Q4_K_M`)** | **49.87 tok/s** (`100.3 GB/s`, `2.67 GB` VRAM) | 47.58 tok/s | **`ssdllm` wins (+4.8%)!** |
-| **Qwen3-30B-A3B (`Q4_0`, 30B MoE, 17.63 GB)** | **4.93 tok/s** (3-Tier VRAM+RAM+Direct NVMe) | 10.65 tok/s (Full RAM) | **3.86 GB VRAM + 12 GB RAM + NVMe** (`65.2%` VRAM / `94.9%` 3-tier hit) |
+| **Qwen3-30B-A3B (`Q4_0`, 30B MoE, 17.63 GB)** | **6.67 tok/s** (3-Tier + 1-read `.ssdexp` NVMe) | 10.65 tok/s (Full RAM) | **3.88 GB VRAM + 12 GB RAM + NVMe** (`71.4%` VRAM / `97.1%` 3-tier hit!) |
 
 ### Additional Modes & Stress Tests
 
@@ -45,7 +45,7 @@ Tier 3 (NVMe SSD, Direct I/O `FILE_FLAG_NO_BUFFERING`)
 |---|---:|---:|---:|---:|
 | **OLMoE 7B — Auto Static Fused 1-Submit GPU Top-K (`Q4_0`)** | **4.15 GB** | ~0 MB | **120.74 tok/s** | **84.39 GB/s** |
 | **OLMoE 7B — 3-Tier + Async 1-Read `.ssdexp` Direct NVMe (`512 MB VRAM`)** | **0.98 GB** | 2,048 MB | **3.19 tok/s** | 68.4% hit rate |
-| **Qwen3-30B-A3B (30B!) — 3-Tier GTX 1060 + LFU-LRU + Direct NVMe** | **3.86 GB** | 12,000 MB | **4.93 tok/s** | 94.9% hit rate |
+| **Qwen3-30B-A3B (30B!) — 3-Tier GTX 1060 + 1-Read `.ssdexp` Direct NVMe** | **3.88 GB** | 12,000 MB | **6.67 tok/s** | 97.1% hit rate |
 | Qwen3-30B-A3B (30B!) — CPU Full RAM (`--mode mmap`) | 0 GB | 17,630 MB | 1.68 tok/s | 3.15 GB/s |
 | Mistral-7B-v0.3 (`Q4_K_M`, 4.37 GB) — 24 GPU + 8 RAM | 4.51 GB | ~1,100 MB | 1.67 tok/s | 7.19 GB/s |
 | TinyLlama 1.1B (`Q8_0`) — Pure-Rust CPU (`--mode mmap`, AVX2) | 0 MB | 1,171 MB | 8.81 tok/s | 9.68 GB/s |

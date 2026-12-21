@@ -252,6 +252,67 @@ pub fn dequantize_row(bytes: &[u8], dtype: GgmlType, out: &mut [f32]) {
                 }
             }
         }
+        GgmlType::Q5_K => {
+            // 256 weights per 176-byte super-block (used by Q5_K_M / Q5_K_S models!).
+            debug_assert_eq!(n % 256, 0);
+            for (block_idx, block) in bytes.chunks_exact(176).enumerate() {
+                let d = f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
+                let dmin = f16_to_f32(u16::from_le_bytes([block[2], block[3]]));
+                let scales = &block[4..16];
+                let qh = &block[16..48];
+                let qs = &block[48..176];
+                let dst = &mut out[block_idx * 256..(block_idx + 1) * 256];
+                for j in 0..4 {
+                    let (sc1, m1) = get_scale_min_k4(2 * j, scales);
+                    let (sc2, m2) = get_scale_min_k4(2 * j + 1, scales);
+                    let d1 = d * (sc1 as f32);
+                    let min1 = dmin * (m1 as f32);
+                    let d2 = d * (sc2 as f32);
+                    let min2 = dmin * (m2 as f32);
+                    let u1 = 1u8 << (2 * j);
+                    let u2 = 1u8 << (2 * j + 1);
+                    let q = &qs[j * 32..(j + 1) * 32];
+                    let base = j * 64;
+                    for l in 0..32 {
+                        let q1 = (q[l] & 0x0F) + if (qh[l] & u1) != 0 { 16 } else { 0 };
+                        let q2 = (q[l] >> 4) + if (qh[l] & u2) != 0 { 16 } else { 0 };
+                        dst[base + l] = d1 * (q1 as f32) - min1;
+                        dst[base + 32 + l] = d2 * (q2 as f32) - min2;
+                    }
+                }
+            }
+        }
+        GgmlType::Q3_K => {
+            // 256 weights per 110-byte super-block (used by Q3_K_M / Q3_K_L / Q3_K_S models!).
+            debug_assert_eq!(n % 256, 0);
+            for (block_idx, block) in bytes.chunks_exact(110).enumerate() {
+                let hmask = &block[0..32];
+                let qs = &block[32..96];
+                let sc_u8 = unpack_q3_k_scales(&block[96..108]);
+                let d = f16_to_f32(u16::from_le_bytes([block[108], block[109]]));
+                let dst = &mut out[block_idx * 256..(block_idx + 1) * 256];
+                let mut out_idx = 0usize;
+                let mut is = 0usize;
+                for half in 0..2 {
+                    let q = &qs[half * 32..(half + 1) * 32];
+                    for s in 0..4 {
+                        let shift = s * 2;
+                        let m = 1u8 << (half * 4 + s);
+                        for j in 0..2 {
+                            let dl = d * ((sc_u8[is] as i32 - 32) as f32);
+                            is += 1;
+                            for l in 0..16 {
+                                let idx = j * 16 + l;
+                                let q2 = ((q[idx] >> shift) & 3) as i32;
+                                let qv = q2 - if (hmask[idx] & m) != 0 { 0 } else { 4 };
+                                dst[out_idx] = dl * (qv as f32);
+                                out_idx += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         GgmlType::Q6_K => {
             // 256 weights per 210-byte super-block (used by Q4_K_M token_embd.weight!).
             debug_assert_eq!(n % 256, 0);
@@ -308,6 +369,8 @@ pub fn matmul_vec(
             GgmlType::Q4_0 => dot_q4_0(row_data, x),
             GgmlType::Q4_1 => dot_q4_1(row_data, x),
             GgmlType::Q4_K => dot_q4_k(row_data, x),
+            GgmlType::Q5_K => dot_q5_k(row_data, x),
+            GgmlType::Q3_K => dot_q3_k(row_data, x),
             GgmlType::Q6_K => dot_q6_k(row_data, x),
             GgmlType::F16 => dot_f16(row_data, x),
             GgmlType::F32 => dot_f32(row_data, x),
@@ -441,6 +504,109 @@ fn dot_q4_k(row: &[u8], x: &[f32]) -> f32 {
                 sum_x2 += x2[l];
             }
             block_sum += d1 * s1 - min1 * sum_x1 + d2 * s2 - min2 * sum_x2;
+        }
+        total += block_sum;
+    }
+    total
+}
+
+/// Unpacks the 16 6-bit scales from 12 bytes in `Q3_K` (`sc_u8[i] - 32` is signed scale).
+#[inline(always)]
+pub fn unpack_q3_k_scales(scales: &[u8]) -> [u8; 16] {
+    let a0 = u32::from_le_bytes([scales[0], scales[1], scales[2], scales[3]]);
+    let a1 = u32::from_le_bytes([scales[4], scales[5], scales[6], scales[7]]);
+    let a2 = u32::from_le_bytes([scales[8], scales[9], scales[10], scales[11]]);
+    const KMASK1: u32 = 0x0303_0303;
+    const KMASK2: u32 = 0x0F0F_0F0F;
+    let s0 = (a0 & KMASK2) | (((a2 >> 0) & KMASK1) << 4);
+    let s1 = (a1 & KMASK2) | (((a2 >> 2) & KMASK1) << 4);
+    let s2 = ((a0 >> 4) & KMASK2) | (((a2 >> 4) & KMASK1) << 4);
+    let s3 = ((a1 >> 4) & KMASK2) | (((a2 >> 6) & KMASK1) << 4);
+    let mut out = [0u8; 16];
+    out[0..4].copy_from_slice(&s0.to_le_bytes());
+    out[4..8].copy_from_slice(&s1.to_le_bytes());
+    out[8..12].copy_from_slice(&s2.to_le_bytes());
+    out[12..16].copy_from_slice(&s3.to_le_bytes());
+    out
+}
+
+/// Dot product of a Q5_K super-block row (256 weights per 176-byte block) with `x`.
+#[inline]
+fn dot_q5_k(row: &[u8], x: &[f32]) -> f32 {
+    let mut total = 0.0f32;
+    for (block, x_chunk) in row.chunks_exact(176).zip(x.chunks_exact(256)) {
+        let d = f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
+        let dmin = f16_to_f32(u16::from_le_bytes([block[2], block[3]]));
+        let scales = &block[4..16];
+        let qh = &block[16..48];
+        let qs = &block[48..176];
+
+        let mut block_sum = 0.0f32;
+        for j in 0..4 {
+            let (sc1, m1) = get_scale_min_k4(2 * j, scales);
+            let (sc2, m2) = get_scale_min_k4(2 * j + 1, scales);
+            let d1 = d * (sc1 as f32);
+            let min1 = dmin * (m1 as f32);
+            let d2 = d * (sc2 as f32);
+            let min2 = dmin * (m2 as f32);
+            let u1 = 1u8 << (2 * j);
+            let u2 = 1u8 << (2 * j + 1);
+
+            let q = &qs[j * 32..(j + 1) * 32];
+            let x1 = &x_chunk[j * 64..j * 64 + 32];
+            let x2 = &x_chunk[j * 64 + 32..j * 64 + 64];
+
+            let mut s1 = 0.0f32;
+            let mut sum_x1 = 0.0f32;
+            let mut s2 = 0.0f32;
+            let mut sum_x2 = 0.0f32;
+            for l in 0..32 {
+                let q1 = (q[l] & 0x0F) + if (qh[l] & u1) != 0 { 16 } else { 0 };
+                let q2 = (q[l] >> 4) + if (qh[l] & u2) != 0 { 16 } else { 0 };
+                s1 += (q1 as f32) * x1[l];
+                sum_x1 += x1[l];
+                s2 += (q2 as f32) * x2[l];
+                sum_x2 += x2[l];
+            }
+            block_sum += d1 * s1 - min1 * sum_x1 + d2 * s2 - min2 * sum_x2;
+        }
+        total += block_sum;
+    }
+    total
+}
+
+/// Dot product of a Q3_K super-block row (256 weights per 110-byte block) with `x`.
+#[inline]
+fn dot_q3_k(row: &[u8], x: &[f32]) -> f32 {
+    let mut total = 0.0f32;
+    for (block, x_chunk) in row.chunks_exact(110).zip(x.chunks_exact(256)) {
+        let hmask = &block[0..32];
+        let qs = &block[32..96];
+        let sc_u8 = unpack_q3_k_scales(&block[96..108]);
+        let d = f16_to_f32(u16::from_le_bytes([block[108], block[109]]));
+
+        let mut x_off = 0usize;
+        let mut is = 0usize;
+        let mut block_sum = 0.0f32;
+        for half in 0..2 {
+            let q = &qs[half * 32..(half + 1) * 32];
+            for s in 0..4 {
+                let shift = s * 2;
+                let m = 1u8 << (half * 4 + s);
+                for j in 0..2 {
+                    let dl = d * ((sc_u8[is] as i32 - 32) as f32);
+                    is += 1;
+                    let mut sub_sum = 0.0f32;
+                    for l in 0..16 {
+                        let idx = j * 16 + l;
+                        let q2 = ((q[idx] >> shift) & 3) as i32;
+                        let qv = q2 - if (hmask[idx] & m) != 0 { 0 } else { 4 };
+                        sub_sum += (qv as f32) * x_chunk[x_off + l];
+                    }
+                    block_sum += dl * sub_sum;
+                    x_off += 16;
+                }
+            }
         }
         total += block_sum;
     }
@@ -597,5 +763,48 @@ mod tests {
             let back = f16_to_f32(h);
             assert!((back - v).abs() <= v.abs() * 1e-3 + 1e-7, "v={v} h={h:#06x} back={back}");
         }
+    }
+
+    #[test]
+    fn test_q5_k_dot_matches_dequantized() {
+        let mut block = [0u8; 176];
+        block[0..2].copy_from_slice(&0x3800u16.to_le_bytes()); // d = 0.5
+        block[2..4].copy_from_slice(&0x3400u16.to_le_bytes()); // dmin = 0.25
+        for i in 0..12 {
+            block[4 + i] = ((i * 7 + 3) & 0xFF) as u8;
+        }
+        for i in 0..32 {
+            block[16 + i] = ((i * 19 + 1) & 0xFF) as u8;
+        }
+        for i in 0..128 {
+            block[48 + i] = ((i * 13 + 5) & 0xFF) as u8;
+        }
+        let x: Vec<f32> = (0..256).map(|j| ((j as f32) - 128.0) * 0.01).collect();
+        let mut deq = [0.0f32; 256];
+        dequantize_row(&block, GgmlType::Q5_K, &mut deq);
+        let expected: f32 = deq.iter().zip(x.iter()).map(|(a, b)| a * b).sum();
+        let actual = dot_q5_k(&block, &x);
+        assert!((actual - expected).abs() < 1e-3, "actual={actual} expected={expected}");
+    }
+
+    #[test]
+    fn test_q3_k_dot_matches_dequantized() {
+        let mut block = [0u8; 110];
+        for i in 0..32 {
+            block[i] = ((i * 17 + 5) & 0xFF) as u8;
+        }
+        for i in 0..64 {
+            block[32 + i] = ((i * 23 + 11) & 0xFF) as u8;
+        }
+        for i in 0..12 {
+            block[96 + i] = ((i * 13 + 7) & 0xFF) as u8;
+        }
+        block[108..110].copy_from_slice(&0x3800u16.to_le_bytes()); // d = 0.5
+        let x: Vec<f32> = (0..256).map(|j| ((j as f32) - 128.0) * 0.01).collect();
+        let mut deq = [0.0f32; 256];
+        dequantize_row(&block, GgmlType::Q3_K, &mut deq);
+        let expected: f32 = deq.iter().zip(x.iter()).map(|(a, b)| a * b).sum();
+        let actual = dot_q3_k(&block, &x);
+        assert!((actual - expected).abs() < 1e-3, "actual={actual} expected={expected}");
     }
 }

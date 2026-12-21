@@ -22,7 +22,8 @@ enum QuantPipe {
     Q8_0,
     Q4_0,
     Q4_1, // Also used for losslessly unpacked Q4_K!
-    Q6_K,
+    Q5_K,
+    Q6_K, // Also used for losslessly unpacked Q3_K!
 }
 
 impl QuantPipe {
@@ -31,7 +32,8 @@ impl QuantPipe {
             GgmlType::Q8_0 => Ok(Self::Q8_0),
             GgmlType::Q4_0 => Ok(Self::Q4_0),
             GgmlType::Q4_1 | GgmlType::Q4_K => Ok(Self::Q4_1),
-            GgmlType::Q6_K => Ok(Self::Q6_K),
+            GgmlType::Q5_K => Ok(Self::Q5_K),
+            GgmlType::Q6_K | GgmlType::Q3_K => Ok(Self::Q6_K),
             other => Err(format!("Unsupported GPU dense dtype: {:?}", other)),
         }
     }
@@ -94,10 +96,12 @@ pub struct GpuEngine {
     pipe_q8_0: wgpu::ComputePipeline,
     pipe_q4_0: wgpu::ComputePipeline,
     pipe_q4_1: wgpu::ComputePipeline,
+    pipe_q5_k: wgpu::ComputePipeline,
     pipe_q6_k: wgpu::ComputePipeline,
     pipe_q8_0_batch: wgpu::ComputePipeline,
     pipe_q4_0_batch: wgpu::ComputePipeline,
     pipe_q4_1_batch: wgpu::ComputePipeline,
+    pipe_q5_k_batch: wgpu::ComputePipeline,
     pipe_q6_k_batch: wgpu::ComputePipeline,
     pipe_rmsnorm: wgpu::ComputePipeline,
     pipe_rmsnorm_batch: wgpu::ComputePipeline,
@@ -195,10 +199,12 @@ impl GpuEngine {
         let pipe_q8_0 = make_pipeline("q8_0_matvec");
         let pipe_q4_0 = make_pipeline("q4_0_matvec");
         let pipe_q4_1 = make_pipeline("q4_1_matvec");
+        let pipe_q5_k = make_pipeline("q5_k_matvec");
         let pipe_q6_k = make_pipeline("q6_k_matvec");
         let pipe_q8_0_batch = make_pipeline("q8_0_matmul_batch");
         let pipe_q4_0_batch = make_pipeline("q4_0_matmul_batch");
         let pipe_q4_1_batch = make_pipeline("q4_1_matmul_batch");
+        let pipe_q5_k_batch = make_pipeline("q5_k_matmul_batch");
         let pipe_q6_k_batch = make_pipeline("q6_k_matmul_batch");
         let pipe_rmsnorm = make_pipeline("rmsnorm");
         let pipe_rmsnorm_batch = make_pipeline("rmsnorm_batch");
@@ -214,8 +220,8 @@ impl GpuEngine {
         });
         let pipe_gqa_attn = make_pipeline("gqa_attention");
         let pipe_gqa_attn_batch = make_pipeline("gqa_attention_batch");
-        let pipe_swiglu = make_pipeline("swiglu");
-        let pipe_swiglu_batch = make_pipeline("swiglu_batch");
+        let pipe_swiglu = make_pipeline(if cfg.use_geglu { "geglu" } else { "swiglu" });
+        let pipe_swiglu_batch = make_pipeline(if cfg.use_geglu { "geglu_batch" } else { "swiglu_batch" });
         let pipe_vec_add = make_pipeline("vec_add");
         let pipe_vec_add_batch = make_pipeline("vec_add_batch");
         let pipe_vec_bias_batch = make_pipeline("vec_add_bias_batch");
@@ -304,10 +310,12 @@ impl GpuEngine {
         let l_q8_0 = pipe_q8_0.get_bind_group_layout(0);
         let l_q4_0 = pipe_q4_0.get_bind_group_layout(0);
         let l_q4_1 = pipe_q4_1.get_bind_group_layout(0);
+        let l_q5_k = pipe_q5_k.get_bind_group_layout(0);
         let l_q6_k = pipe_q6_k.get_bind_group_layout(0);
         let l_q8_0_b = pipe_q8_0_batch.get_bind_group_layout(0);
         let l_q4_0_b = pipe_q4_0_batch.get_bind_group_layout(0);
         let l_q4_1_b = pipe_q4_1_batch.get_bind_group_layout(0);
+        let l_q5_k_b = pipe_q5_k_batch.get_bind_group_layout(0);
         let l_q6_k_b = pipe_q6_k_batch.get_bind_group_layout(0);
         let rope_layout = pipe_rope_kv.get_bind_group_layout(0);
         let rope_batch_layout = pipe_rope_kv_batch.get_bind_group_layout(0);
@@ -350,12 +358,14 @@ impl GpuEngine {
                 QuantPipe::Q8_0 => &l_q8_0,
                 QuantPipe::Q4_0 => &l_q4_0,
                 QuantPipe::Q4_1 => &l_q4_1,
+                QuantPipe::Q5_K => &l_q5_k,
                 QuantPipe::Q6_K => &l_q6_k,
             };
             let layout_b = match pipe {
                 QuantPipe::Q8_0 => &l_q8_0_b,
                 QuantPipe::Q4_0 => &l_q4_0_b,
                 QuantPipe::Q4_1 => &l_q4_1_b,
+                QuantPipe::Q5_K => &l_q5_k_b,
                 QuantPipe::Q6_K => &l_q6_k_b,
             };
             let bg = make_4_bg(&device, layout, &u_mv, x_buf, &w_buf, out_buf);
@@ -385,7 +395,7 @@ impl GpuEngine {
             let wo = bind_matrix(wo_b, wo_t, dim, dim, &buf_xb, &buf_xb2, &mut vram_bytes)?;
             let w_gate = bind_matrix(wg_b, wg_t, dim, hidden_dim, &buf_xb, &buf_hb, &mut vram_bytes)?;
             let w_up = bind_matrix(wu_b, wu_t, dim, hidden_dim, &buf_xb, &buf_hb2, &mut vram_bytes)?;
-            let bg_fused_gu = if w_gate.pipe == w_up.pipe {
+            let bg_fused_gu = if !cfg.use_geglu && w_gate.pipe == w_up.pipe {
                 match w_gate.pipe {
                     QuantPipe::Q4_1 => Some((
                         make_5_bg(&device, &l_dense_gu_q4_1, &w_gate.u_mv, &buf_xb, &w_gate.w_buf, &w_up.w_buf, &buf_hb),
@@ -544,10 +554,12 @@ impl GpuEngine {
             pipe_q8_0,
             pipe_q4_0,
             pipe_q4_1,
+            pipe_q5_k,
             pipe_q6_k,
             pipe_q8_0_batch,
             pipe_q4_0_batch,
             pipe_q4_1_batch,
+            pipe_q5_k_batch,
             pipe_q6_k_batch,
             pipe_rmsnorm,
             pipe_rmsnorm_batch,
@@ -604,6 +616,11 @@ impl GpuEngine {
             }
             QuantPipe::Q4_1 => {
                 pass.set_pipeline(&self.pipe_q4_1);
+                pass.set_bind_group(0, &qb.bg, &[]);
+                pass.dispatch_workgroups(out_dim as u32, 1, 1);
+            }
+            QuantPipe::Q5_K => {
+                pass.set_pipeline(&self.pipe_q5_k);
                 pass.set_bind_group(0, &qb.bg, &[]);
                 pass.dispatch_workgroups(out_dim as u32, 1, 1);
             }
@@ -711,6 +728,11 @@ impl GpuEngine {
             }
             QuantPipe::Q4_1 => {
                 pass.set_pipeline(&self.pipe_q4_1_batch);
+                pass.set_bind_group(0, &qb.bg_batch, &[]);
+                pass.dispatch_workgroups(out_dim as u32, 1, 1);
+            }
+            QuantPipe::Q5_K => {
+                pass.set_pipeline(&self.pipe_q5_k_batch);
                 pass.set_bind_group(0, &qb.bg_batch, &[]);
                 pass.dispatch_workgroups(out_dim as u32, 1, 1);
             }

@@ -29,6 +29,10 @@ pub struct ModelConfig {
     pub rms_norm_eps: f32,
     pub rope_freq_base: f32,
     pub use_neox_rope: bool,
+    /// Embedding multiplier (`sqrt(dim)` for Gemma / Gemma 2, `1.0` for Llama/Qwen/Phi).
+    pub embed_scale: f32,
+    /// True for Gemma / Gemma 2 (`gelu_tanh(gate) * up` instead of `silu(gate) * up`).
+    pub use_geglu: bool,
     /// MoE fields (`0` for dense models).
     pub n_experts: usize,
     pub n_experts_used: usize,
@@ -223,7 +227,12 @@ impl<'a> LlamaModel<'a> {
         let rope_freq_base = gguf
             .get_f32(&format!("{arch}.rope.freq_base"))
             .unwrap_or(10_000.0);
-        let use_neox_rope = matches!(arch.as_str(), "olmoe" | "qwen2" | "qwen2moe" | "qwen3moe");
+        let use_neox_rope = matches!(
+            arch.as_str(),
+            "olmoe" | "qwen2" | "qwen2moe" | "qwen3moe" | "phi3" | "gemma" | "gemma2"
+        );
+        let use_geglu = matches!(arch.as_str(), "gemma" | "gemma2");
+        let embed_scale = if use_geglu { (dim as f32).sqrt() } else { 1.0 };
         let normalize_expert_weights = matches!(arch.as_str(), "qwen3moe" | "mixtral");
 
         let (embd_info, embd_bytes) = gguf.tensor_bytes("token_embd.weight")?;
@@ -242,6 +251,8 @@ impl<'a> LlamaModel<'a> {
             rms_norm_eps,
             rope_freq_base,
             use_neox_rope,
+            embed_scale,
+            use_geglu,
             n_experts,
             n_experts_used,
             normalize_expert_weights,
@@ -295,13 +306,41 @@ impl<'a> LlamaModel<'a> {
                     exps_down: Some(load_view(&format!("blk.{i}.ffn_down_exps.weight"))?),
                 });
             } else {
+                // Support both standard split Q/K/V + Gate/Up AND Phi-3/4 fused `attn_qkv` / `ffn_up`!
+                let (wq, wk, wv) = if let Ok(qkv) = load_view(&format!("blk.{i}.attn_qkv.weight")) {
+                    let (be, bb) = qkv.dtype.block_layout();
+                    let row_bytes = (dim / be) * bb;
+                    let q_bytes = config.q_dim() * row_bytes;
+                    let kv_bytes = config.kv_dim() * row_bytes;
+                    (
+                        TensorView { bytes: &qkv.bytes[0..q_bytes], dtype: qkv.dtype },
+                        TensorView { bytes: &qkv.bytes[q_bytes..q_bytes + kv_bytes], dtype: qkv.dtype },
+                        TensorView { bytes: &qkv.bytes[q_bytes + kv_bytes..q_bytes + 2 * kv_bytes], dtype: qkv.dtype },
+                    )
+                } else {
+                    (
+                        load_view(&format!("blk.{i}.attn_q.weight"))?,
+                        load_view(&format!("blk.{i}.attn_k.weight"))?,
+                        load_view(&format!("blk.{i}.attn_v.weight"))?,
+                    )
+                };
+                let (w_gate, w_up) = if let Ok(wg) = load_view(&format!("blk.{i}.ffn_gate.weight")) {
+                    (wg, load_view(&format!("blk.{i}.ffn_up.weight"))?)
+                } else {
+                    let fused = load_view(&format!("blk.{i}.ffn_up.weight"))?;
+                    let half = fused.bytes.len() / 2;
+                    (
+                        TensorView { bytes: &fused.bytes[0..half], dtype: fused.dtype },
+                        TensorView { bytes: &fused.bytes[half..], dtype: fused.dtype },
+                    )
+                };
                 mmap_layers.push(MmapLayer {
-                    wq: load_view(&format!("blk.{i}.attn_q.weight"))?,
-                    wk: load_view(&format!("blk.{i}.attn_k.weight"))?,
-                    wv: load_view(&format!("blk.{i}.attn_v.weight"))?,
+                    wq,
+                    wk,
+                    wv,
                     wo: load_view(&format!("blk.{i}.attn_output.weight"))?,
-                    w_gate: Some(load_view(&format!("blk.{i}.ffn_gate.weight"))?),
-                    w_up: Some(load_view(&format!("blk.{i}.ffn_up.weight"))?),
+                    w_gate: Some(w_gate),
+                    w_up: Some(w_up),
                     w_down: Some(load_view(&format!("blk.{i}.ffn_down.weight"))?),
                     router: None,
                     exps_gate: None,
@@ -412,6 +451,12 @@ impl<'a> LlamaModel<'a> {
             self.token_embd.dtype,
             &mut state.x,
         );
+        if self.config.embed_scale != 1.0 {
+            let s = self.config.embed_scale;
+            for v in &mut state.x {
+                *v *= s;
+            }
+        }
     }
 
     fn compute_logits_cpu(&self, state: &mut RunState) {

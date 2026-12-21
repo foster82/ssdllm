@@ -313,6 +313,24 @@ fn extract_chat_prompt(json: &str, template: ChatTemplate, no_think: bool) -> St
             }
             prompt.push_str("<|start_header_id|>assistant<|end_header_id|>\n\n");
         }
+        ChatTemplate::Gemma => {
+            for (role, content) in &messages {
+                let tag = if role == "assistant" { "model" } else { "user" };
+                prompt.push_str(&format!("<start_of_turn>{tag}\n{content}<end_of_turn>\n"));
+            }
+            prompt.push_str("<start_of_turn>model\n");
+        }
+        ChatTemplate::Phi3 => {
+            for (role, content) in &messages {
+                let tag = match role.as_str() {
+                    "system" => "<|system|>",
+                    "assistant" => "<|assistant|>",
+                    _ => "<|user|>",
+                };
+                prompt.push_str(&format!("{tag}\n{content}<|end|>\n"));
+            }
+            prompt.push_str("<|assistant|>\n");
+        }
         ChatTemplate::Olmoe => {
             for (role, content) in &messages {
                 let tag = if role == "assistant" { "<|assistant|>" } else { "<|user|>" };

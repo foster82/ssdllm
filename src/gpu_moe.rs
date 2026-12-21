@@ -52,6 +52,7 @@ struct VramExpertSlot {
     buf_down: wgpu::Buffer,
     bg_gate: wgpu::BindGroup,
     bg_up: wgpu::BindGroup,
+    bg_fused_gu_q4_0: Option<wgpu::BindGroup>,
     bg_down_q4_0: wgpu::BindGroup,
     bg_down_q4_1: wgpu::BindGroup,
     down_dtype: GgmlType,
@@ -112,6 +113,7 @@ pub struct GpuMoeEngine {
     pipe_moe_gate_up_q4_0: wgpu::ComputePipeline,
     pipe_moe_down_q4_0: wgpu::ComputePipeline,
     pipe_moe_down_q4_1: wgpu::ComputePipeline,
+    pipe_slot_gu_q4_0: wgpu::ComputePipeline,
 
     buf_x: wgpu::Buffer,
     u_pos: wgpu::Buffer,
@@ -247,6 +249,7 @@ impl GpuMoeEngine {
         let pipe_moe_gate_up_q4_0 = make_pipe("moe_gate_up_swiglu_q4_0");
         let pipe_moe_down_q4_0 = make_pipe("moe_down_reduce_q4_0");
         let pipe_moe_down_q4_1 = make_pipe("moe_down_reduce_q4_1");
+        let pipe_slot_gu_q4_0 = make_pipe("dense_gate_up_swiglu_q4_0");
 
         let rw = wgpu::BufferUsages::STORAGE
             | wgpu::BufferUsages::COPY_SRC
@@ -699,6 +702,7 @@ impl GpuMoeEngine {
                 });
             }
         } else {
+            let l_slot_gu_q4_0 = pipe_slot_gu_q4_0.get_bind_group_layout(0);
             slots.reserve(max_vram_experts);
             for _ in 0..max_vram_experts {
                 let make_slot_buf = |sz: usize| {
@@ -715,6 +719,11 @@ impl GpuMoeEngine {
 
                 let bg_gate = make_4_bg(&device, layout_for(gate_dtype), &u_mv_dim_hid, &buf_xb, &buf_gate, &buf_hb);
                 let bg_up = make_4_bg(&device, layout_for(up_dtype), &u_mv_dim_hid, &buf_xb, &buf_up, &buf_hb2);
+                let bg_fused_gu_q4_0 = if gate_dtype == GgmlType::Q4_0 && up_dtype == GgmlType::Q4_0 {
+                    Some(make_5_bg(&device, &l_slot_gu_q4_0, &u_mv_dim_hid, &buf_xb, &buf_gate, &buf_up, &buf_hb))
+                } else {
+                    None
+                };
                 let bg_down_q4_0 = make_4_bg(&device, &q4_0_layout, &u_mv_hid_dim, &buf_hb, &buf_down, &buf_exp_out);
                 let bg_down_q4_1 = make_4_bg(&device, &q4_1_layout, &u_mv_hid_dim, &buf_hb, &buf_down, &buf_exp_out);
 
@@ -724,6 +733,7 @@ impl GpuMoeEngine {
                     buf_down,
                     bg_gate,
                     bg_up,
+                    bg_fused_gu_q4_0,
                     bg_down_q4_0,
                     bg_down_q4_1,
                     down_dtype: GgmlType::Q4_1,
@@ -782,6 +792,7 @@ impl GpuMoeEngine {
             pipe_moe_gate_up_q4_0,
             pipe_moe_down_q4_0,
             pipe_moe_down_q4_1,
+            pipe_slot_gu_q4_0,
             buf_x,
             u_pos,
             buf_router_out,
@@ -1292,23 +1303,29 @@ impl GpuMoeEngine {
         dim_groups: u32,
     ) {
         let slot = &self.slots[slot_idx];
-        let pipe_for = |dt: GgmlType| match dt {
-            GgmlType::Q4_0 => &self.pipe_q4_0,
-            GgmlType::Q4_1 => &self.pipe_q4_1,
-            other => panic!("Unsupported expert dtype: {:?}", other),
-        };
+        if let Some(ref bg_gu) = slot.bg_fused_gu_q4_0 {
+            pass.set_pipeline(&self.pipe_slot_gu_q4_0);
+            pass.set_bind_group(0, bg_gu, &[]);
+            pass.dispatch_workgroups(self.hidden_dim as u32, 1, 1);
+        } else {
+            let pipe_for = |dt: GgmlType| match dt {
+                GgmlType::Q4_0 => &self.pipe_q4_0,
+                GgmlType::Q4_1 => &self.pipe_q4_1,
+                other => panic!("Unsupported expert dtype: {:?}", other),
+            };
 
-        pass.set_pipeline(pipe_for(self.gate_dtype));
-        pass.set_bind_group(0, &slot.bg_gate, &[]);
-        pass.dispatch_workgroups(self.hidden_dim as u32, 1, 1);
+            pass.set_pipeline(pipe_for(self.gate_dtype));
+            pass.set_bind_group(0, &slot.bg_gate, &[]);
+            pass.dispatch_workgroups(self.hidden_dim as u32, 1, 1);
 
-        pass.set_pipeline(pipe_for(self.up_dtype));
-        pass.set_bind_group(0, &slot.bg_up, &[]);
-        pass.dispatch_workgroups(self.hidden_dim as u32, 1, 1);
+            pass.set_pipeline(pipe_for(self.up_dtype));
+            pass.set_bind_group(0, &slot.bg_up, &[]);
+            pass.dispatch_workgroups(self.hidden_dim as u32, 1, 1);
 
-        pass.set_pipeline(&self.pipe_swiglu);
-        pass.set_bind_group(0, &self.bg_swiglu, &[]);
-        pass.dispatch_workgroups(hid_groups, 1, 1);
+            pass.set_pipeline(&self.pipe_swiglu);
+            pass.set_bind_group(0, &self.bg_swiglu, &[]);
+            pass.dispatch_workgroups(hid_groups, 1, 1);
+        }
 
         match slot.down_dtype {
             GgmlType::Q4_0 => {
@@ -1418,8 +1435,9 @@ pub fn soa_packed_bytes(n_elems: usize, dtype: GgmlType) -> usize {
         // v0.4: f16 scales packed 2-per-u32 (matches native Q4_0/Q4_1 byte sizes!)
         GgmlType::Q4_0 => n_blocks * 18,
         GgmlType::Q4_1 | GgmlType::Q4_K => n_blocks * 20, // Q4_K unpacks into Q4_1 SoA with f16 (d, m)
+        GgmlType::Q5_K => n_blocks * 24,                  // f16 (d, m) + u32 qh_mask + 4 u32 nibbles
         GgmlType::Q8_0 => n_blocks * 9 * 4,
-        GgmlType::Q6_K => (n_elems / 16) * 18,
+        GgmlType::Q6_K | GgmlType::Q3_K => (n_elems / 16) * 18, // Q3_K unpacks losslessly into Q6_K SoA!
         other => panic!("Unsupported SoA dtype: {:?}", other),
     }
 }
@@ -1532,6 +1550,115 @@ pub fn pack_quant_into(raw: &[u8], dtype: GgmlType, out: &mut Vec<u32>) {
                             b_hi[w * 4 + 3],
                         ]));
                     }
+                }
+            }
+        }
+        GgmlType::Q5_K => {
+            // Unpacks each 256-weight Q5_K super-block (176 bytes) into 8 32-weight SoA sub-blocks:
+            //   Region 1: n_blocks u32s of packed f16 (d_s, -min_s)
+            //   Region 2: n_blocks u32s of 32-bit high-bit masks (bit i = high bit of weight i)
+            //   Region 3: n_blocks * 4 u32s of packed 4-bit low nibbles (low=0..16, high=16..32)
+            let n_super = raw.len() / 176;
+            let n_blocks = n_super * 8;
+            out.reserve(n_blocks * 6);
+            // Region 1: scales
+            for block in raw.chunks_exact(176) {
+                let d = f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
+                let dmin = f16_to_f32(u16::from_le_bytes([block[2], block[3]]));
+                let scales = &block[4..16];
+                for s in 0..8 {
+                    let (sc, m) = get_scale_min_k4_u8(s, scales);
+                    let d_h = f32_to_f16(d * (sc as f32)) as u32;
+                    let m_h = f32_to_f16(-dmin * (m as f32)) as u32;
+                    out.push(d_h | (m_h << 16));
+                }
+            }
+            // Region 2: 32-bit high-bit masks per sub-block
+            for block in raw.chunks_exact(176) {
+                let qh = &block[16..48];
+                for j in 0..4 {
+                    let u1 = 1u8 << (2 * j);
+                    let u2 = 1u8 << (2 * j + 1);
+                    let mut m1 = 0u32;
+                    let mut m2 = 0u32;
+                    for l in 0..32 {
+                        if (qh[l] & u1) != 0 {
+                            m1 |= 1u32 << l;
+                        }
+                        if (qh[l] & u2) != 0 {
+                            m2 |= 1u32 << l;
+                        }
+                    }
+                    out.push(m1);
+                    out.push(m2);
+                }
+            }
+            // Region 3: low 4-bit nibbles in Q4_1 order
+            for block in raw.chunks_exact(176) {
+                let qs = &block[48..176];
+                for j in 0..4 {
+                    let q = &qs[j * 32..(j + 1) * 32];
+                    let mut b_lo = [0u8; 16];
+                    let mut b_hi = [0u8; 16];
+                    for l in 0..16 {
+                        b_lo[l] = (q[l] & 0x0F) | ((q[l + 16] & 0x0F) << 4);
+                        b_hi[l] = (q[l] >> 4) | ((q[l + 16] >> 4) << 4);
+                    }
+                    for w in 0..4 {
+                        out.push(u32::from_le_bytes([
+                            b_lo[w * 4],
+                            b_lo[w * 4 + 1],
+                            b_lo[w * 4 + 2],
+                            b_lo[w * 4 + 3],
+                        ]));
+                    }
+                    for w in 0..4 {
+                        out.push(u32::from_le_bytes([
+                            b_hi[w * 4],
+                            b_hi[w * 4 + 1],
+                            b_hi[w * 4 + 2],
+                            b_hi[w * 4 + 3],
+                        ]));
+                    }
+                }
+            }
+        }
+        GgmlType::Q3_K => {
+            // Losslessly unpacks Q3_K (16-elem sub-blocks) into our existing Q6_K SoA format!
+            let n_super = raw.len() / 110;
+            out.reserve(n_super * (8 + 64));
+            for block in raw.chunks_exact(110) {
+                let sc_u8 = crate::math::unpack_q3_k_scales(&block[96..108]);
+                let d = f16_to_f32(u16::from_le_bytes([block[108], block[109]]));
+                for pair in sc_u8.chunks_exact(2) {
+                    let s0 = f32_to_f16(d * ((pair[0] as i32 - 32) as f32)) as u32;
+                    let s1 = f32_to_f16(d * ((pair[1] as i32 - 32) as f32)) as u32;
+                    out.push(s0 | (s1 << 16));
+                }
+            }
+            let mut q256 = [0u8; 256];
+            for block in raw.chunks_exact(110) {
+                let hmask = &block[0..32];
+                let qs = &block[32..96];
+                let mut out_idx = 0usize;
+                for half in 0..2 {
+                    let q = &qs[half * 32..(half + 1) * 32];
+                    for s in 0..4 {
+                        let shift = s * 2;
+                        let m = 1u8 << (half * 4 + s);
+                        for j in 0..2 {
+                            for l in 0..16 {
+                                let idx = j * 16 + l;
+                                let q2 = ((q[idx] >> shift) & 3) as i32;
+                                let qv = (q2 - if (hmask[idx] & m) != 0 { 0 } else { 4 }) as i8 as u8;
+                                q256[out_idx] = qv;
+                                out_idx += 1;
+                            }
+                        }
+                    }
+                }
+                for chunk in q256.chunks_exact(4) {
+                    out.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
                 }
             }
         }

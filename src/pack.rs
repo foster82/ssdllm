@@ -51,7 +51,10 @@ pub fn pack_moe_experts<P1: AsRef<Path>, P2: AsRef<Path>>(
     let arch = gguf.get_str("general.architecture").unwrap_or("llama");
     let n_layers = gguf.get_u32(&format!("{arch}.block_count"))? as usize;
     let dim = gguf.get_u32(&format!("{arch}.embedding_length"))? as usize;
-    let hidden_dim = gguf.get_u32(&format!("{arch}.feed_forward_length"))? as usize;
+    let hidden_dim = gguf
+        .get_u32(&format!("{arch}.expert_feed_forward_length"))
+        .or_else(|_| gguf.get_u32(&format!("{arch}.feed_forward_length")))?
+        as usize;
     let n_experts = gguf.get_u32(&format!("{arch}.expert_count")).unwrap_or(0) as usize;
     if n_experts == 0 {
         return Err("Model is not a Mixture-of-Experts (expert_count == 0)".to_string());
