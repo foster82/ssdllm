@@ -401,3 +401,18 @@ In v0.4.0 we attacked the three remaining GPU hardware bottlenecks — **quantiz
   2. Groups all `(token, weight)` pairs by unique `expert_id` and queues all NVMe misses for Layer `l` in **one burst** while GPU crunches VRAM/RAM hits.
   3. Applies each loaded expert to **every prompt token in the batch** that selected it before moving to Layer `l + 1`.
 - **Result:** Cut cold 15-token `Qwen3-30B-A3B` `.ssdexp` prefill from **`16.08 s -> 12.83 s` (+25.3% faster)**, lifted Direct NVMe throughput to **`0.65 GB/s`** (93% of our M.2 slot's hardware ceiling), and wired batched prefill into `chat` as well as `run`!
+
+---
+
+## Milestone 11 (v1.0.0) — Complete Local LLM Platform (Web UI, Prefix KV Caching, Sampling, Pull, CI/CD)
+
+### 1. Built-in Browser Chat UI & Prefix KV Caching (`ssdllm serve`)
+- **Zero-dependency Web UI (`src/webui.html`):** Embedded via `include_str!("webui.html")` and served on `GET /` with live SSE streaming, Markdown/code rendering, temperature/max-tokens/no-think controls, and a live telemetry bar (`tok/s`, KV prefix cache reuse, 3-tier VRAM/RAM/NVMe hit rates).
+- **Prefix KV Caching:** `serve` tracks the exact token sequence currently resident in the GPU KV cache and computes the Longest Common Prefix (LCP) on every incoming request — reusing the cached KV states and running batched prefill on **only** the newly added turn tokens.
+
+### 2. Sampling Quality & CLI Polish
+- Added **repetition penalty (`--repeat-penalty`)** over a 64-token sliding window, **Min-P dynamic tail filtering (`--min-p`)**, **custom system prompts (`--system`)**, and one-command Hugging Face model downloading (**`ssdllm pull <repo> <file.gguf>`**).
+- Added cross-platform **GitHub Actions CI/CD** (`.github/workflows/ci.yml`) running `cargo test` on Windows, Linux, and macOS and publishing portable release binaries on `v*` tags.
+
+### 3. Hardware Engineering Lesson — Why Unpacked `f16` `Q4_1` SoA Beat Native `Q4_K` on GPU
+- We implemented and benchmarked a native 144-byte `Q4_K` WGSL kernel (`18 B/32 weights` vs `20 B/32 weights` for `f16` `Q4_1` SoA). Although it saved ~150 MB VRAM, decoding the 6-bit packed scales inside the inner loop required 4 header loads + branching bit-unpacking per word, dropping `Qwen2.5-3B` from **`50.93 -> 35.13 tok/s`**. Keeping `f16` `Q4_1` SoA (1 single `unpack2x16float` load, 0 branches) gave **+45% higher real-world throughput**!

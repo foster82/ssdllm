@@ -180,41 +180,74 @@ impl Tokenizer {
         self.stop_token_ids.contains(&id)
     }
 
-    /// Formats a user turn using the model's native chat template.
-    /// When `no_think` is true on ChatML (Qwen3), prefills an empty `<think>` block
-    /// so the model answers immediately instead of spending tokens reasoning.
-    pub fn format_chat_turn(&self, user_msg: &str, is_first_turn: bool, no_think: bool) -> String {
+    /// Formats a user turn using the model's native chat template (with optional system prompt on turn 0).
+    pub fn format_chat_turn(
+        &self,
+        user_msg: &str,
+        is_first_turn: bool,
+        no_think: bool,
+        system_prompt: Option<&str>,
+    ) -> String {
+        let sys = if is_first_turn { system_prompt } else { None };
         match self.chat_template {
             ChatTemplate::ChatMl => {
-                let prefix = if is_first_turn { "" } else { "<|im_end|>\n" };
+                let prefix = if is_first_turn {
+                    sys.map(|s| format!("<|im_start|>system\n{s}<|im_end|>\n")).unwrap_or_default()
+                } else {
+                    "<|im_end|>\n".to_string()
+                };
                 let think_suffix = if no_think { "<think>\n\n</think>\n\n" } else { "" };
                 format!(
                     "{prefix}<|im_start|>user\n{user_msg}<|im_end|>\n<|im_start|>assistant\n{think_suffix}"
                 )
             }
             ChatTemplate::Llama3 => {
-                let prefix = if is_first_turn { "" } else { "<|eot_id|>" };
+                let prefix = if is_first_turn {
+                    sys.map(|s| format!("<|start_header_id|>system<|end_header_id|>\n\n{s}<|eot_id|>")).unwrap_or_default()
+                } else {
+                    "<|eot_id|>".to_string()
+                };
                 format!(
                     "{prefix}<|start_header_id|>user<|end_header_id|>\n\n{user_msg}<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n"
                 )
             }
             ChatTemplate::Gemma => {
                 let prefix = if is_first_turn { "" } else { "<end_of_turn>\n" };
-                format!("{prefix}<start_of_turn>user\n{user_msg}<end_of_turn>\n<start_of_turn>model\n")
+                let body = match sys {
+                    Some(s) => format!("{s}\n\n{user_msg}"),
+                    None => user_msg.to_string(),
+                };
+                format!("{prefix}<start_of_turn>user\n{body}<end_of_turn>\n<start_of_turn>model\n")
             }
             ChatTemplate::Phi3 => {
-                let prefix = if is_first_turn { "" } else { "<|end|>\n" };
+                let prefix = if is_first_turn {
+                    sys.map(|s| format!("<|system|>\n{s}<|end|>\n")).unwrap_or_default()
+                } else {
+                    "<|end|>\n".to_string()
+                };
                 format!("{prefix}<|user|>\n{user_msg}<|end|>\n<|assistant|>\n")
             }
             ChatTemplate::Olmoe => {
-                let prefix = if is_first_turn { "" } else { "\n" };
+                let prefix = if is_first_turn {
+                    sys.map(|s| format!("{s}\n\n")).unwrap_or_default()
+                } else {
+                    "\n".to_string()
+                };
                 format!("{prefix}<|user|>\n{user_msg}\n<|assistant|>\n")
             }
             ChatTemplate::Mistral => {
-                format!("[INST] {user_msg} [/INST]")
+                let body = match sys {
+                    Some(s) => format!("{s}\n\n{user_msg}"),
+                    None => user_msg.to_string(),
+                };
+                format!("[INST] {body} [/INST]")
             }
             ChatTemplate::Generic => {
-                let prefix = if is_first_turn { "" } else { "\n" };
+                let prefix = if is_first_turn {
+                    sys.map(|s| format!("System: {s}\n")).unwrap_or_default()
+                } else {
+                    "\n".to_string()
+                };
                 format!("{prefix}User: {user_msg}\nAssistant:")
             }
         }

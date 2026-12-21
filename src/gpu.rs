@@ -21,7 +21,8 @@ use wgpu::util::DeviceExt;
 enum QuantPipe {
     Q8_0,
     Q4_0,
-    Q4_1, // Also used for losslessly unpacked Q4_K!
+    Q4_1,
+    Q4_K, // Native 144-byte Q4_K SoA (exact 18 B/32 weights!)
     Q5_K,
     Q6_K, // Also used for losslessly unpacked Q3_K!
 }
@@ -41,6 +42,7 @@ impl QuantPipe {
     fn block_elems(self) -> usize {
         match self {
             Self::Q6_K => 16,
+            Self::Q4_K => 256,
             _ => 32,
         }
     }
@@ -96,11 +98,13 @@ pub struct GpuEngine {
     pipe_q8_0: wgpu::ComputePipeline,
     pipe_q4_0: wgpu::ComputePipeline,
     pipe_q4_1: wgpu::ComputePipeline,
+    pipe_q4_k: wgpu::ComputePipeline,
     pipe_q5_k: wgpu::ComputePipeline,
     pipe_q6_k: wgpu::ComputePipeline,
     pipe_q8_0_batch: wgpu::ComputePipeline,
     pipe_q4_0_batch: wgpu::ComputePipeline,
     pipe_q4_1_batch: wgpu::ComputePipeline,
+    pipe_q4_k_batch: wgpu::ComputePipeline,
     pipe_q5_k_batch: wgpu::ComputePipeline,
     pipe_q6_k_batch: wgpu::ComputePipeline,
     pipe_rmsnorm: wgpu::ComputePipeline,
@@ -115,6 +119,7 @@ pub struct GpuEngine {
     pipe_vec_add_batch: wgpu::ComputePipeline,
     pipe_vec_bias_batch: wgpu::ComputePipeline,
     pipe_dense_gu_q4_1: wgpu::ComputePipeline,
+    pipe_dense_gu_q4_k: wgpu::ComputePipeline,
     pipe_dense_gu_q8_0: wgpu::ComputePipeline,
 
     buf_x: wgpu::Buffer,
@@ -199,11 +204,13 @@ impl GpuEngine {
         let pipe_q8_0 = make_pipeline("q8_0_matvec");
         let pipe_q4_0 = make_pipeline("q4_0_matvec");
         let pipe_q4_1 = make_pipeline("q4_1_matvec");
+        let pipe_q4_k = make_pipeline("q4_k_matvec");
         let pipe_q5_k = make_pipeline("q5_k_matvec");
         let pipe_q6_k = make_pipeline("q6_k_matvec");
         let pipe_q8_0_batch = make_pipeline("q8_0_matmul_batch");
         let pipe_q4_0_batch = make_pipeline("q4_0_matmul_batch");
         let pipe_q4_1_batch = make_pipeline("q4_1_matmul_batch");
+        let pipe_q4_k_batch = make_pipeline("q4_k_matmul_batch");
         let pipe_q5_k_batch = make_pipeline("q5_k_matmul_batch");
         let pipe_q6_k_batch = make_pipeline("q6_k_matmul_batch");
         let pipe_rmsnorm = make_pipeline("rmsnorm");
@@ -226,8 +233,10 @@ impl GpuEngine {
         let pipe_vec_add_batch = make_pipeline("vec_add_batch");
         let pipe_vec_bias_batch = make_pipeline("vec_add_bias_batch");
         let pipe_dense_gu_q4_1 = make_pipeline("dense_gate_up_swiglu_q4_1");
+        let pipe_dense_gu_q4_k = make_pipeline("dense_gate_up_swiglu_q4_k");
         let pipe_dense_gu_q8_0 = make_pipeline("dense_gate_up_swiglu_q8_0");
         let l_dense_gu_q4_1 = pipe_dense_gu_q4_1.get_bind_group_layout(0);
+        let l_dense_gu_q4_k = pipe_dense_gu_q4_k.get_bind_group_layout(0);
         let l_dense_gu_q8_0 = pipe_dense_gu_q8_0.get_bind_group_layout(0);
 
         let dim = cfg.dim;
@@ -310,11 +319,13 @@ impl GpuEngine {
         let l_q8_0 = pipe_q8_0.get_bind_group_layout(0);
         let l_q4_0 = pipe_q4_0.get_bind_group_layout(0);
         let l_q4_1 = pipe_q4_1.get_bind_group_layout(0);
+        let l_q4_k = pipe_q4_k.get_bind_group_layout(0);
         let l_q5_k = pipe_q5_k.get_bind_group_layout(0);
         let l_q6_k = pipe_q6_k.get_bind_group_layout(0);
         let l_q8_0_b = pipe_q8_0_batch.get_bind_group_layout(0);
         let l_q4_0_b = pipe_q4_0_batch.get_bind_group_layout(0);
         let l_q4_1_b = pipe_q4_1_batch.get_bind_group_layout(0);
+        let l_q4_k_b = pipe_q4_k_batch.get_bind_group_layout(0);
         let l_q5_k_b = pipe_q5_k_batch.get_bind_group_layout(0);
         let l_q6_k_b = pipe_q6_k_batch.get_bind_group_layout(0);
         let rope_layout = pipe_rope_kv.get_bind_group_layout(0);
@@ -358,6 +369,7 @@ impl GpuEngine {
                 QuantPipe::Q8_0 => &l_q8_0,
                 QuantPipe::Q4_0 => &l_q4_0,
                 QuantPipe::Q4_1 => &l_q4_1,
+                QuantPipe::Q4_K => &l_q4_k,
                 QuantPipe::Q5_K => &l_q5_k,
                 QuantPipe::Q6_K => &l_q6_k,
             };
@@ -365,6 +377,7 @@ impl GpuEngine {
                 QuantPipe::Q8_0 => &l_q8_0_b,
                 QuantPipe::Q4_0 => &l_q4_0_b,
                 QuantPipe::Q4_1 => &l_q4_1_b,
+                QuantPipe::Q4_K => &l_q4_k_b,
                 QuantPipe::Q5_K => &l_q5_k_b,
                 QuantPipe::Q6_K => &l_q6_k_b,
             };
@@ -400,6 +413,10 @@ impl GpuEngine {
                     QuantPipe::Q4_1 => Some((
                         make_5_bg(&device, &l_dense_gu_q4_1, &w_gate.u_mv, &buf_xb, &w_gate.w_buf, &w_up.w_buf, &buf_hb),
                         QuantPipe::Q4_1,
+                    )),
+                    QuantPipe::Q4_K => Some((
+                        make_5_bg(&device, &l_dense_gu_q4_k, &w_gate.u_mv, &buf_xb, &w_gate.w_buf, &w_up.w_buf, &buf_hb),
+                        QuantPipe::Q4_K,
                     )),
                     QuantPipe::Q8_0 => Some((
                         make_5_bg(&device, &l_dense_gu_q8_0, &w_gate.u_mv, &buf_xb, &w_gate.w_buf, &w_up.w_buf, &buf_hb),
@@ -554,11 +571,13 @@ impl GpuEngine {
             pipe_q8_0,
             pipe_q4_0,
             pipe_q4_1,
+            pipe_q4_k,
             pipe_q5_k,
             pipe_q6_k,
             pipe_q8_0_batch,
             pipe_q4_0_batch,
             pipe_q4_1_batch,
+            pipe_q4_k_batch,
             pipe_q5_k_batch,
             pipe_q6_k_batch,
             pipe_rmsnorm,
@@ -573,6 +592,7 @@ impl GpuEngine {
             pipe_vec_add_batch,
             pipe_vec_bias_batch,
             pipe_dense_gu_q4_1,
+            pipe_dense_gu_q4_k,
             pipe_dense_gu_q8_0,
             buf_x,
             u_pos,
@@ -616,6 +636,11 @@ impl GpuEngine {
             }
             QuantPipe::Q4_1 => {
                 pass.set_pipeline(&self.pipe_q4_1);
+                pass.set_bind_group(0, &qb.bg, &[]);
+                pass.dispatch_workgroups(out_dim as u32, 1, 1);
+            }
+            QuantPipe::Q4_K => {
+                pass.set_pipeline(&self.pipe_q4_k);
                 pass.set_bind_group(0, &qb.bg, &[]);
                 pass.dispatch_workgroups(out_dim as u32, 1, 1);
             }
@@ -687,6 +712,7 @@ impl GpuEngine {
             if let Some((ref bg_gu, pipe)) = layer.bg_fused_gu {
                 match pipe {
                     QuantPipe::Q4_1 => pass.set_pipeline(&self.pipe_dense_gu_q4_1),
+                    QuantPipe::Q4_K => pass.set_pipeline(&self.pipe_dense_gu_q4_k),
                     QuantPipe::Q8_0 => pass.set_pipeline(&self.pipe_dense_gu_q8_0),
                     _ => unreachable!(),
                 }
@@ -728,6 +754,11 @@ impl GpuEngine {
             }
             QuantPipe::Q4_1 => {
                 pass.set_pipeline(&self.pipe_q4_1_batch);
+                pass.set_bind_group(0, &qb.bg_batch, &[]);
+                pass.dispatch_workgroups(out_dim as u32, 1, 1);
+            }
+            QuantPipe::Q4_K => {
+                pass.set_pipeline(&self.pipe_q4_k_batch);
                 pass.set_bind_group(0, &qb.bg_batch, &[]);
                 pass.dispatch_workgroups(out_dim as u32, 1, 1);
             }

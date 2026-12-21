@@ -13,10 +13,21 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+const WEBUI_HTML: &str = include_str!("webui.html");
+
+/// Telemetry returned by the inference callback for the Web UI & server logs.
+pub struct ServeResult {
+    pub reply: String,
+    pub prompt_tokens: usize,
+    pub prefix_cached: usize,
+    pub gen_tokens: usize,
+    pub secs: f64,
+    pub cache_summary: String,
+}
+
 /// Starts a blocking HTTP/1.1 server on `127.0.0.1:<port>`.
 ///
-/// The `generate` callback takes `(prompt, max_tokens, temp, on_token_callback)`
-/// so both non-streaming JSON and live SSE (`"stream": true`) share one engine loop!
+/// Serves both the built-in Browser Chat UI (`GET /`) and OpenAI-compatible APIs!
 pub fn run_http_server<F>(
     port: u16,
     model_name: &str,
@@ -25,14 +36,15 @@ pub fn run_http_server<F>(
     mut generate: F,
 ) -> Result<(), String>
 where
-    F: FnMut(&str, usize, f32, &mut dyn FnMut(&str)) -> (String, usize, usize, f64),
+    F: FnMut(&str, usize, f32, &mut dyn FnMut(&str)) -> ServeResult,
 {
     let addr = format!("127.0.0.1:{port}");
     let listener =
         TcpListener::bind(&addr).map_err(|e| format!("Failed to bind {addr}: {e}"))?;
-    println!("=== ssdllm OpenAI-Compatible API Server (Template: {chat_template:?}) ===");
-    println!("Listening on http://{addr}");
+    println!("=== ssdllm Web UI + OpenAI API Server (Template: {chat_template:?} | Prefix KV Cache!) ===");
+    println!("Web Chat UI: http://{addr}");
     println!("Endpoints:");
+    println!("  GET  http://{addr}/                     (Built-in Browser Chat UI!)");
     println!("  GET  http://{addr}/v1/models");
     println!("  POST http://{addr}/v1/chat/completions  (supports \"stream\": true SSE!)");
     println!("  POST http://{addr}/v1/completions");
@@ -54,7 +66,7 @@ fn handle_connection<F>(
     no_think: bool,
     generate: &mut F,
 ) where
-    F: FnMut(&str, usize, f32, &mut dyn FnMut(&str)) -> (String, usize, usize, f64),
+    F: FnMut(&str, usize, f32, &mut dyn FnMut(&str)) -> ServeResult,
 {
     let mut reader = BufReader::new(match stream.try_clone() {
         Ok(c) => c,
@@ -102,6 +114,15 @@ fn handle_connection<F>(
         .unwrap_or(0);
 
     match (method, path) {
+        ("GET", "/") | ("GET", "/index.html") => {
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                WEBUI_HTML.len()
+            );
+            let _ = stream.write_all(header.as_bytes());
+            let _ = stream.write_all(WEBUI_HTML.as_bytes());
+            let _ = stream.flush();
+        }
         ("GET", "/v1/models") | ("GET", "/models") => {
             let resp = format!(
                 r#"{{"object":"list","data":[{{"id":"{}","object":"model","created":{},"owned_by":"ssdllm"}}]}}"#,
@@ -111,8 +132,9 @@ fn handle_connection<F>(
             send_response(&mut stream, "200 OK", &resp);
         }
         ("POST", "/v1/chat/completions") => {
-            let prompt = extract_chat_prompt(&body, chat_template, no_think);
-            let max_tokens = extract_json_usize(&body, "max_tokens").unwrap_or(128);
+            let req_no_think = extract_json_bool(&body, "no_think").unwrap_or(no_think);
+            let prompt = extract_chat_prompt(&body, chat_template, req_no_think);
+            let max_tokens = extract_json_usize(&body, "max_tokens").unwrap_or(256);
             let temp = extract_json_f32(&body, "temperature").unwrap_or(0.7);
             let is_stream = extract_json_bool(&body, "stream").unwrap_or(false);
 
@@ -127,32 +149,32 @@ fn handle_connection<F>(
                     let _ = stream.write_all(chunk.as_bytes());
                     let _ = stream.flush();
                 };
-                let (_reply, prompt_toks, gen_toks, secs) =
-                    generate(&prompt, max_tokens, temp, &mut cb);
+                let res = generate(&prompt, max_tokens, temp, &mut cb);
+                let tps = res.gen_tokens as f64 / res.secs.max(1e-6);
 
                 let final_chunk = format!(
-                    "data: {{\"id\":\"chatcmpl-{now}\",\"object\":\"chat.completion.chunk\",\"created\":{now},\"model\":\"{esc_model}\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"stop\"}}]}}\n\ndata: [DONE]\n\n"
+                    "data: {{\"id\":\"chatcmpl-{now}\",\"object\":\"chat.completion.chunk\",\"created\":{now},\"model\":\"{esc_model}\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"stop\"}}],\"ssdllm_stats\":{{\"tok_per_sec\":{tps:.2},\"prompt_tokens\":{},\"prefix_cached\":{},\"cache_summary\":\"{}\"}}}}\n\ndata: [DONE]\n\n",
+                    res.prompt_tokens,
+                    res.prefix_cached,
+                    json_escape(&res.cache_summary)
                 );
                 let _ = stream.write_all(final_chunk.as_bytes());
                 let _ = stream.flush();
 
                 println!(
-                    "[POST /v1/chat/completions SSE] {} prompt + {} gen toks in {:.2}s ({:.1} tok/s)",
-                    prompt_toks,
-                    gen_toks,
-                    secs,
-                    gen_toks as f64 / secs.max(1e-6)
+                    "[POST /v1/chat/completions SSE] {} prompt ({} cached!) + {} gen toks in {:.2}s ({:.1} tok/s)",
+                    res.prompt_tokens, res.prefix_cached, res.gen_tokens, res.secs, tps
                 );
             } else {
                 let mut noop = |_: &str| {};
-                let (reply, prompt_toks, gen_toks, secs) =
-                    generate(&prompt, max_tokens, temp, &mut noop);
+                let res = generate(&prompt, max_tokens, temp, &mut noop);
                 println!(
-                    "[POST /v1/chat/completions] {} prompt + {} gen toks in {:.2}s ({:.1} tok/s)",
-                    prompt_toks,
-                    gen_toks,
-                    secs,
-                    gen_toks as f64 / secs.max(1e-6)
+                    "[POST /v1/chat/completions] {} prompt ({} cached!) + {} gen toks in {:.2}s ({:.1} tok/s)",
+                    res.prompt_tokens,
+                    res.prefix_cached,
+                    res.gen_tokens,
+                    res.secs,
+                    res.gen_tokens as f64 / res.secs.max(1e-6)
                 );
 
                 let resp = format!(
@@ -160,10 +182,10 @@ fn handle_connection<F>(
                     now,
                     now,
                     json_escape(model_name),
-                    json_escape(reply.trim()),
-                    prompt_toks,
-                    gen_toks,
-                    prompt_toks + gen_toks
+                    json_escape(res.reply.trim()),
+                    res.prompt_tokens,
+                    res.gen_tokens,
+                    res.prompt_tokens + res.gen_tokens
                 );
                 send_response(&mut stream, "200 OK", &resp);
             }
@@ -174,14 +196,14 @@ fn handle_connection<F>(
             let temp = extract_json_f32(&body, "temperature").unwrap_or(0.7);
 
             let mut noop = |_: &str| {};
-            let (reply, prompt_toks, gen_toks, secs) =
-                generate(&prompt, max_tokens, temp, &mut noop);
+            let res = generate(&prompt, max_tokens, temp, &mut noop);
             println!(
-                "[POST /v1/completions] {} prompt + {} gen toks in {:.2}s ({:.1} tok/s)",
-                prompt_toks,
-                gen_toks,
-                secs,
-                gen_toks as f64 / secs.max(1e-6)
+                "[POST /v1/completions] {} prompt ({} cached!) + {} gen toks in {:.2}s ({:.1} tok/s)",
+                res.prompt_tokens,
+                res.prefix_cached,
+                res.gen_tokens,
+                res.secs,
+                res.gen_tokens as f64 / res.secs.max(1e-6)
             );
 
             let resp = format!(
@@ -189,10 +211,10 @@ fn handle_connection<F>(
                 now,
                 now,
                 json_escape(model_name),
-                json_escape(&reply),
-                prompt_toks,
-                gen_toks,
-                prompt_toks + gen_toks
+                json_escape(&res.reply),
+                res.prompt_tokens,
+                res.gen_tokens,
+                res.prompt_tokens + res.gen_tokens
             );
             send_response(&mut stream, "200 OK", &resp);
         }

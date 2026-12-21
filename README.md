@@ -76,8 +76,12 @@ cargo test
 # 5. Interactive multi-turn chat (persistent KV cache!)
 .\target\release\ssdllm.exe chat models\OLMoE-1B-7B-0924-Instruct-Q4_0.gguf --gpu-layers 16
 
-# 6. OpenAI-compatible local HTTP server (drop-in for Ollama/OpenAI clients)
-.\target\release\ssdllm.exe serve models\tinyllama-1.1b-chat-v1.0.Q8_0.gguf --gpu-layers 22 --port 8080
+# 6. Built-in Browser Chat UI + OpenAI-compatible HTTP server (with Prefix KV Caching!)
+.\target\release\ssdllm.exe serve models\Qwen2.5-3B-Instruct-Q4_K_M.gguf --gpu-layers 36 --port 8080
+# Then open http://127.0.0.1:8080 in your browser!
+
+# 7. Download any GGUF model from Hugging Face in one command
+.\target\release\ssdllm.exe pull bartowski/Llama-3.2-3B-Instruct-GGUF Llama-3.2-3B-Instruct-Q4_K_M.gguf
 ```
 
 ## Learning Guide

@@ -859,6 +859,24 @@ impl<'a> LlamaModel<'a> {
     }
 }
 
+/// Applies standard repetition penalty over the recent token window (`penalty > 1.0` discourages loops).
+pub fn apply_repeat_penalty(logits: &mut [f32], recent_tokens: &[u32], penalty: f32) {
+    if (penalty - 1.0).abs() < 1e-4 || recent_tokens.is_empty() {
+        return;
+    }
+    let window = &recent_tokens[recent_tokens.len().saturating_sub(64)..];
+    for &tok in window {
+        let idx = tok as usize;
+        if idx < logits.len() {
+            if logits[idx] > 0.0 {
+                logits[idx] /= penalty;
+            } else {
+                logits[idx] *= penalty;
+            }
+        }
+    }
+}
+
 pub fn sample_argmax(logits: &[f32]) -> u32 {
     let mut best_idx = 0usize;
     let mut best_val = f32::NEG_INFINITY;
@@ -871,7 +889,13 @@ pub fn sample_argmax(logits: &[f32]) -> u32 {
     best_idx as u32
 }
 
-pub fn sample_top_p(logits: &mut [f32], temp: f32, top_p: f32, rng_state: &mut u64) -> u32 {
+pub fn sample_top_p(
+    logits: &mut [f32],
+    temp: f32,
+    top_p: f32,
+    min_p: f32,
+    rng_state: &mut u64,
+) -> u32 {
     if temp <= 0.0 {
         return sample_argmax(logits);
     }
@@ -881,13 +905,18 @@ pub fn sample_top_p(logits: &mut [f32], temp: f32, top_p: f32, rng_state: &mut u
     }
     softmax(logits);
 
-    let cutoff = (1.0 - top_p) / (logits.len() as f32);
+    let max_p = logits.iter().copied().fold(0.0f32, f32::max);
+    let min_p_thresh = if min_p > 0.0 { max_p * min_p } else { 0.0 };
+    let cutoff = ((1.0 - top_p) / (logits.len() as f32)).max(min_p_thresh);
     let mut candidates: Vec<(usize, f32)> = logits
         .iter()
         .enumerate()
         .filter(|&(_, &p)| p >= cutoff)
         .map(|(i, &p)| (i, p))
         .collect();
+    if candidates.is_empty() {
+        return sample_argmax(logits);
+    }
     candidates.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
 
     let mut cum = 0.0f32;

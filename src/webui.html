@@ -1,0 +1,226 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>ssdllm — Local 3-Tier LLM Engine</title>
+<style>
+  :root {
+    --bg: #0d1117; --panel: #161b22; --border: #30363d;
+    --text: #e6edf3; --muted: #8b949e; --accent: #58a6ff;
+    --user: #1f3a5f; --ai: #161b22; --green: #3fb950; --amber: #d29922;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background: var(--bg); color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    display: flex; flex-direction: column; height: 100vh;
+  }
+  header {
+    background: var(--panel); border-bottom: 1px solid var(--border);
+    padding: 12px 20px; display: flex; align-items: center; justify-content: space-between;
+    flex-wrap: wrap; gap: 10px;
+  }
+  .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 1.05rem; }
+  .badge {
+    font-size: 0.75rem; padding: 3px 8px; border-radius: 999px;
+    background: #21262d; border: 1px solid var(--border); color: var(--accent);
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+  .controls { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; font-size: 0.85rem; color: var(--muted); }
+  .controls label { display: flex; align-items: center; gap: 5px; }
+  .controls input[type="number"] {
+    width: 64px; background: var(--bg); color: var(--text);
+    border: 1px solid var(--border); border-radius: 6px; padding: 3px 6px;
+  }
+  button {
+    background: var(--accent); color: #0d1117; border: none; border-radius: 6px;
+    padding: 6px 12px; font-weight: 600; cursor: pointer; font-size: 0.85rem;
+  }
+  button.secondary { background: #21262d; color: var(--text); border: 1px solid var(--border); }
+  button:disabled { opacity: 0.5; cursor: not-allowed; }
+  #telemetry {
+    background: #10151c; border-bottom: 1px solid var(--border);
+    padding: 6px 20px; font-size: 0.78rem; color: var(--muted);
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    display: flex; gap: 18px; flex-wrap: wrap;
+  }
+  #telemetry span b { color: var(--green); }
+  #chat {
+    flex: 1; overflow-y: auto; padding: 20px;
+    display: flex; flex-direction: column; gap: 14px; max-width: 920px; width: 100%; margin: 0 auto;
+  }
+  .msg {
+    padding: 12px 16px; border-radius: 10px; line-height: 1.55;
+    max-width: 88%; white-space: pre-wrap; word-wrap: break-word; font-size: 0.95rem;
+  }
+  .msg.user { align-self: flex-end; background: var(--user); border: 1px solid #2d5585; }
+  .msg.assistant { align-self: flex-start; background: var(--ai); border: 1px solid var(--border); }
+  .msg pre {
+    background: #0d1117; border: 1px solid var(--border); border-radius: 6px;
+    padding: 10px; margin: 8px 0; overflow-x: auto; font-size: 0.85rem;
+  }
+  .msg code {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    background: #0d1117; padding: 1px 4px; border-radius: 4px; font-size: 0.88em;
+  }
+  .msg pre code { padding: 0; background: none; }
+  footer {
+    background: var(--panel); border-top: 1px solid var(--border); padding: 12px 20px;
+  }
+  .input-wrap {
+    max-width: 920px; margin: 0 auto; display: flex; gap: 10px;
+  }
+  textarea {
+    flex: 1; background: var(--bg); color: var(--text);
+    border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px;
+    font-family: inherit; font-size: 0.95rem; resize: none; height: 48px;
+  }
+  textarea:focus { outline: 1px solid var(--accent); }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <span>⚡ ssdllm</span>
+    <span class="badge" id="model-name">loading...</span>
+  </div>
+  <div class="controls">
+    <label>Temp <input id="temp" type="number" step="0.1" min="0" max="2" value="0.7" /></label>
+    <label>Max <input id="max-toks" type="number" step="32" min="16" max="2048" value="256" /></label>
+    <label><input id="no-think" type="checkbox" checked /> No-Think</label>
+    <button class="secondary" onclick="clearChat()">New Chat</button>
+  </div>
+</header>
+<div id="telemetry">
+  <span>Status: <b id="st-state">Ready</b></span>
+  <span>Speed: <b id="st-tps">—</b></span>
+  <span>KV Prefix Cache: <b id="st-prefix">—</b></span>
+  <span>3-Tier Cache: <b id="st-cache">—</b></span>
+</div>
+<main id="chat"></main>
+<footer>
+  <div class="input-wrap">
+    <textarea id="prompt" placeholder="Ask anything... (Enter to send, Shift+Enter for newline)"></textarea>
+    <button id="send-btn" onclick="send()">Send</button>
+  </div>
+</footer>
+<script>
+let messages = [];
+let modelId = "ssdllm";
+
+fetch("/v1/models").then(r => r.json()).then(d => {
+  if (d.data && d.data[0]) {
+    modelId = d.data[0].id;
+    document.getElementById("model-name").textContent = modelId;
+  }
+}).catch(() => {});
+
+function escapeHtml(s) {
+  return s.replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");
+}
+function renderMarkdown(text) {
+  const parts = text.split(/```(\w*)\n?([\s\S]*?)```/g);
+  let html = "";
+  for (let i = 0; i < parts.length; i += 3) {
+    let prose = escapeHtml(parts[i])
+      .replace(/`([^`]+)`/g, "<code>$1</code>")
+      .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+    html += prose;
+    if (i + 2 < parts.length) {
+      html += `<pre><code>${escapeHtml(parts[i + 2])}</code></pre>`;
+    }
+  }
+  return html;
+}
+function appendMsg(role, text) {
+  const el = document.createElement("div");
+  el.className = "msg " + role;
+  el.innerHTML = renderMarkdown(text);
+  const chat = document.getElementById("chat");
+  chat.appendChild(el);
+  chat.scrollTop = chat.scrollHeight;
+  return el;
+}
+function clearChat() {
+  messages = [];
+  document.getElementById("chat").innerHTML = "";
+  document.getElementById("st-state").textContent = "Cleared";
+}
+async function send() {
+  const box = document.getElementById("prompt");
+  const text = box.value.trim();
+  if (!text) return;
+  box.value = "";
+  messages.push({ role: "user", content: text });
+  appendMsg("user", text);
+  const aiEl = appendMsg("assistant", "");
+  const btn = document.getElementById("send-btn");
+  btn.disabled = true;
+  document.getElementById("st-state").textContent = "Generating...";
+  const t0 = performance.now();
+  let full = "";
+  let chunks = 0;
+  try {
+    const res = await fetch("/v1/chat/completions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model: modelId,
+        messages,
+        stream: true,
+        temperature: parseFloat(document.getElementById("temp").value) || 0.7,
+        max_tokens: parseInt(document.getElementById("max-toks").value) || 256,
+        no_think: document.getElementById("no-think").checked
+      })
+    });
+    const reader = res.body.getReader();
+    const dec = new TextDecoder();
+    let buf = "";
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      const lines = buf.split("\n");
+      buf = lines.pop();
+      for (const line of lines) {
+        if (!line.startsWith("data: ")) continue;
+        const payload = line.slice(6).trim();
+        if (payload === "[DONE]") continue;
+        try {
+          const j = JSON.parse(payload);
+          const delta = j.choices?.[0]?.delta?.content;
+          if (delta) {
+            full += delta;
+            chunks++;
+            aiEl.innerHTML = renderMarkdown(full);
+            const chat = document.getElementById("chat");
+            chat.scrollTop = chat.scrollHeight;
+            const dt = (performance.now() - t0) / 1000;
+            if (dt > 0.05) document.getElementById("st-tps").textContent = (chunks / dt).toFixed(1) + " tok/s";
+          }
+          if (j.ssdllm_stats) {
+            const s = j.ssdllm_stats;
+            document.getElementById("st-tps").textContent = s.tok_per_sec.toFixed(1) + " tok/s";
+            document.getElementById("st-prefix").textContent = `${s.prefix_cached}/${s.prompt_tokens} toks reused`;
+            document.getElementById("st-cache").textContent = s.cache_summary || "Tier 1 VRAM";
+          }
+        } catch {}
+      }
+    }
+    messages.push({ role: "assistant", content: full });
+    document.getElementById("st-state").textContent = "Ready";
+  } catch (e) {
+    aiEl.textContent = "Error: " + e.message;
+    document.getElementById("st-state").textContent = "Error";
+  } finally {
+    btn.disabled = false;
+    box.focus();
+  }
+}
+document.getElementById("prompt").addEventListener("keydown", e => {
+  if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(); }
+});
+</script>
+</body>
+</html>
