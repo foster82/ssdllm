@@ -23,15 +23,16 @@ Tier 3 (NVMe SSD, Direct I/O `FILE_FLAG_NO_BUFFERING`)
 
 ## Real Hardware Benchmarks (GTX 1060 6GB + i7-4790K + 32 GB RAM + Crucial P3 NVMe)
 
-### Dense Model — TinyLlama 1.1B (`Q8_0`, 1.17 GB)
+### Dense Models — TinyLlama 1.1B, Llama-3.2-3B, Qwen2.5-3B & Mistral-7B
 
-| Mode | VRAM | Weight RAM | Decode Speed | Effective BW |
+| Model & Mode | VRAM | Weight RAM | Decode Speed | Effective BW |
 |---|---:|---:|---:|---:|
-| **GTX 1060 Vulkan (Coalesced SoA, 1 submit/tok)** | **1.26 GB** | ~0 MB | **91.05 tok/s** | **100.08 GB/s** |
-| Hybrid 50% GPU + 50% RAM (`--gpu-layers 11`) | 0.59 GB | ~585 MB | 12.54 tok/s | 13.78 GB/s |
-| Pure-Rust CPU (`--mode mmap`, AVX2 + Rayon) | 0 MB | 1,171 MB | 8.81 tok/s | 9.68 GB/s |
-| Async Ping-Pong Stream (`--mode stream`) | 0 MB | 93.6 MB | 2.35 tok/s | 2.58 GB/s |
-| Unbuffered Direct NVMe (`--mode stream --direct-io`) | 0 MB | 93.6 MB | 0.68 tok/s | 0.75 GB/s |
+| **TinyLlama 1.1B (`Q8_0`) — Full GTX 1060 Vulkan** | **1.26 GB** | ~0 MB | **91.05 tok/s** | **100.08 GB/s** |
+| **Llama-3.2-3B-Instruct (`Q4_K_M`) — Full GTX 1060 Vulkan** | **3.07 GB** | ~0 MB | **40.87 tok/s** | **82.18 GB/s** |
+| **Qwen2.5-3B-Instruct (`Q4_K_M`) — Full GTX 1060 Vulkan** | **2.83 GB** | ~0 MB | **38.96 tok/s** | **74.93 GB/s** |
+| TinyLlama 1.1B (`Q8_0`) — Pure-Rust CPU (`--mode mmap`, AVX2) | 0 MB | 1,171 MB | 8.81 tok/s | 9.68 GB/s |
+| Mistral-7B-v0.3 (`Q4_K_M`, 4.37 GB) — 24 GPU + 8 RAM | 4.51 GB | ~1,100 MB | 1.67 tok/s | 7.19 GB/s |
+| TinyLlama 1.1B (`Q8_0`) — Unbuffered Direct NVMe (`--direct-io`) | 0 MB | 93.6 MB | 0.68 tok/s | 0.75 GB/s |
 
 ### Mixture-of-Experts — OLMoE-1B-7B (`Q4_0`, 3.94 GB) & Qwen3-30B-A3B (**30B**, `Q4_0`, 17.63 GB!)
 

@@ -203,6 +203,34 @@ pub fn dequantize_row(bytes: &[u8], dtype: GgmlType, out: &mut [f32]) {
                 }
             }
         }
+        GgmlType::Q6_K => {
+            // 256 weights per 210-byte super-block (used by Q4_K_M token_embd.weight!).
+            debug_assert_eq!(n % 256, 0);
+            for (block_idx, block) in bytes.chunks_exact(210).enumerate() {
+                let ql_all = &block[0..128];
+                let qh_all = &block[128..192];
+                let sc_all = &block[192..208];
+                let d = f16_to_f32(u16::from_le_bytes([block[208], block[209]]));
+                let dst_block = &mut out[block_idx * 256..(block_idx + 1) * 256];
+                for half in 0..2 {
+                    let ql = &ql_all[half * 64..(half + 1) * 64];
+                    let qh = &qh_all[half * 32..(half + 1) * 32];
+                    let sc = &sc_all[half * 8..(half + 1) * 8];
+                    let dst = &mut dst_block[half * 128..(half + 1) * 128];
+                    for l in 0..32 {
+                        let is = l / 16;
+                        let q1 = (((ql[l] & 0x0F) | (((qh[l] >> 0) & 3) << 4)) as i32 - 32) as f32;
+                        let q2 = (((ql[l + 32] & 0x0F) | (((qh[l] >> 2) & 3) << 4)) as i32 - 32) as f32;
+                        let q3 = (((ql[l] >> 4) | (((qh[l] >> 4) & 3) << 4)) as i32 - 32) as f32;
+                        let q4 = (((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4)) as i32 - 32) as f32;
+                        dst[l] = d * (sc[is] as i8 as f32) * q1;
+                        dst[l + 32] = d * (sc[is + 2] as i8 as f32) * q2;
+                        dst[l + 64] = d * (sc[is + 4] as i8 as f32) * q3;
+                        dst[l + 96] = d * (sc[is + 6] as i8 as f32) * q4;
+                    }
+                }
+            }
+        }
         other => panic!("Unsupported dtype for dequantize_row: {:?}", other),
     }
 }

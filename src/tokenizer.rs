@@ -18,6 +18,7 @@ pub enum TokenizerKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChatTemplate {
     ChatMl,  // Qwen2 / Qwen3 (<|im_start|>user ... <|im_end|>)
+    Llama3,  // Llama 3 / 3.1 / 3.2 (<|start_header_id|>user<|end_header_id|>)
     Olmoe,   // OLMoE / Tulu (<|user|> ... <|assistant|>)
     Mistral, // Mistral ([INST] ... [/INST])
     Generic, // Fallback (User: ... Assistant:)
@@ -101,7 +102,16 @@ impl Tokenizer {
 
         // Auto-detect native chat template & stop tokens from the model's vocabulary.
         let mut stop_token_ids = vec![eos_id];
-        let chat_template = if token_to_id.contains_key("<|im_start|>")
+        let chat_template = if token_to_id.contains_key("<|start_header_id|>")
+            && token_to_id.contains_key("<|eot_id|>")
+        {
+            if let Some(&id) = token_to_id.get("<|eot_id|>") {
+                if !stop_token_ids.contains(&id) {
+                    stop_token_ids.push(id);
+                }
+            }
+            ChatTemplate::Llama3
+        } else if token_to_id.contains_key("<|im_start|>")
             && token_to_id.contains_key("<|im_end|>")
         {
             if let Some(&id) = token_to_id.get("<|im_end|>") {
@@ -159,6 +169,12 @@ impl Tokenizer {
                     "{prefix}<|im_start|>user\n{user_msg}<|im_end|>\n<|im_start|>assistant\n{think_suffix}"
                 )
             }
+            ChatTemplate::Llama3 => {
+                let prefix = if is_first_turn { "" } else { "<|eot_id|>" };
+                format!(
+                    "{prefix}<|start_header_id|>user<|end_header_id|>\n\n{user_msg}<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n"
+                )
+            }
             ChatTemplate::Olmoe => {
                 let prefix = if is_first_turn { "" } else { "\n" };
                 format!("{prefix}<|user|>\n{user_msg}\n<|assistant|>\n")
@@ -177,6 +193,10 @@ impl Tokenizer {
     /// `<|user|>`, `[INST]`) as single atomic token IDs!
     pub fn encode(&self, text: &str, add_bos: bool) -> Vec<u32> {
         const SPECIALS: &[&str] = &[
+            "<|begin_of_text|>",
+            "<|start_header_id|>",
+            "<|end_header_id|>",
+            "<|eot_id|>",
             "<|im_start|>",
             "<|im_end|>",
             "<think>",

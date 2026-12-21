@@ -305,6 +305,14 @@ fn extract_chat_prompt(json: &str, template: ChatTemplate, no_think: bool) -> St
                 prompt.push_str("<think>\n\n</think>\n\n");
             }
         }
+        ChatTemplate::Llama3 => {
+            for (role, content) in &messages {
+                prompt.push_str(&format!(
+                    "<|start_header_id|>{role}<|end_header_id|>\n\n{content}<|eot_id|>"
+                ));
+            }
+            prompt.push_str("<|start_header_id|>assistant<|end_header_id|>\n\n");
+        }
         ChatTemplate::Olmoe => {
             for (role, content) in &messages {
                 let tag = if role == "assistant" { "<|assistant|>" } else { "<|user|>" };

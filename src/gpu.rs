@@ -54,6 +54,9 @@ struct GpuLayer {
     wq: QuantBinding,
     wk: QuantBinding,
     wv: QuantBinding,
+    bg_add_bq: Option<wgpu::BindGroup>,
+    bg_add_bk: Option<wgpu::BindGroup>,
+    bg_add_bv: Option<wgpu::BindGroup>,
     bg_rope_kv: wgpu::BindGroup,
     bg_gqa_attn: wgpu::BindGroup,
     wo: QuantBinding,
@@ -216,6 +219,7 @@ impl GpuEngine {
             &[dim as u32, cfg.rms_norm_eps.to_bits(), 0, 0],
         );
         let u_add_dim = make_uniform_u32(&device, "u_add_dim", &[dim as u32, 0, 0, 0]);
+        let u_add_kv = make_uniform_u32(&device, "u_add_kv", &[kv_dim as u32, 0, 0, 0]);
         let u_swiglu = make_uniform_u32(&device, "u_swiglu", &[hidden_dim as u32, 0, 0, 0]);
 
         let inv_sqrt_d = 1.0f32 / (head_dim as f32).sqrt();
@@ -346,11 +350,27 @@ impl GpuEngine {
                 ],
             });
 
+            let bg_add_bq = norms.bq.as_ref().map(|b| {
+                let bb = upload_f32_buf(&device, b, &mut vram_bytes);
+                make_vec_bg(&device, &vec_layout, &u_add_dim, &buf_q, &bb)
+            });
+            let bg_add_bk = norms.bk.as_ref().map(|b| {
+                let bb = upload_f32_buf(&device, b, &mut vram_bytes);
+                make_vec_bg(&device, &vec_layout, &u_add_kv, &buf_k, &bb)
+            });
+            let bg_add_bv = norms.bv.as_ref().map(|b| {
+                let bb = upload_f32_buf(&device, b, &mut vram_bytes);
+                make_vec_bg(&device, &vec_layout, &u_add_kv, &buf_v, &bb)
+            });
+
             layers.push(GpuLayer {
                 bg_attn_norm: make_4_bg(&device, &norm_layout, &u_norm, &buf_x, &b_anorm, &buf_xb),
                 wq,
                 wk,
                 wv,
+                bg_add_bq,
+                bg_add_bk,
+                bg_add_bv,
                 bg_rope_kv,
                 bg_gqa_attn,
                 wo,
@@ -468,6 +488,24 @@ impl GpuEngine {
             self.dispatch_quant(pass, &layer.wq, self.dim);
             self.dispatch_quant(pass, &layer.wk, self.kv_dim);
             self.dispatch_quant(pass, &layer.wv, self.kv_dim);
+
+            // Optional Q/K/V biases (Qwen2 / Qwen2.5)
+            let kv_groups = ((self.kv_dim + 255) / 256) as u32;
+            if let Some(ref bg) = layer.bg_add_bq {
+                pass.set_pipeline(&self.pipe_vec_add);
+                pass.set_bind_group(0, bg, &[]);
+                pass.dispatch_workgroups(dim_groups, 1, 1);
+            }
+            if let Some(ref bg) = layer.bg_add_bk {
+                pass.set_pipeline(&self.pipe_vec_add);
+                pass.set_bind_group(0, bg, &[]);
+                pass.dispatch_workgroups(kv_groups, 1, 1);
+            }
+            if let Some(ref bg) = layer.bg_add_bv {
+                pass.set_pipeline(&self.pipe_vec_add);
+                pass.set_bind_group(0, bg, &[]);
+                pass.dispatch_workgroups(kv_groups, 1, 1);
+            }
 
             pass.set_pipeline(&self.pipe_rope_kv);
             pass.set_bind_group(0, &layer.bg_rope_kv, &[]);

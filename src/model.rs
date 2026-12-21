@@ -61,13 +61,17 @@ pub struct TensorView<'a> {
     pub dtype: GgmlType,
 }
 
-/// Tiny 1D RMSNorm vectors for a layer (always kept dequantized in RAM).
+/// Tiny 1D RMSNorm & optional attention bias vectors for a layer (kept in RAM).
 pub struct LayerNorms {
     pub attn_norm: Vec<f32>,
     pub ffn_norm: Vec<f32>,
     /// Optional QK-Norm vectors (used by OLMoE / Qwen3).
     pub q_norm: Option<Vec<f32>>,
     pub k_norm: Option<Vec<f32>>,
+    /// Optional Q/K/V attention biases (used by Qwen2 / Qwen2.5!).
+    pub bq: Option<Vec<f32>>,
+    pub bk: Option<Vec<f32>>,
+    pub bv: Option<Vec<f32>>,
 }
 
 /// All weights for one dense Transformer block (`blk.{i}.*`).
@@ -271,6 +275,9 @@ impl<'a> LlamaModel<'a> {
                 ffn_norm: load_norm(&format!("blk.{i}.ffn_norm.weight"))?,
                 q_norm: load_norm(&format!("blk.{i}.attn_q_norm.weight")).ok(),
                 k_norm: load_norm(&format!("blk.{i}.attn_k_norm.weight")).ok(),
+                bq: load_norm(&format!("blk.{i}.attn_q.bias")).ok(),
+                bk: load_norm(&format!("blk.{i}.attn_k.bias")).ok(),
+                bv: load_norm(&format!("blk.{i}.attn_v.bias")).ok(),
             });
 
             if config.is_moe() {
@@ -510,6 +517,17 @@ impl<'a> LlamaModel<'a> {
         matmul_vec(&mut state.q, &state.xb, layer.wq.bytes, layer.wq.dtype, dim);
         matmul_vec(&mut state.k, &state.xb, layer.wk.bytes, layer.wk.dtype, dim);
         matmul_vec(&mut state.v, &state.xb, layer.wv.bytes, layer.wv.dtype, dim);
+
+        // Optional Q/K/V biases (used by Qwen2 / Qwen2.5)
+        if let Some(ref bq) = self.layer_norms[l].bq {
+            for (q, &b) in state.q.iter_mut().zip(bq.iter()) { *q += b; }
+        }
+        if let Some(ref bk) = self.layer_norms[l].bk {
+            for (k, &b) in state.k.iter_mut().zip(bk.iter()) { *k += b; }
+        }
+        if let Some(ref bv) = self.layer_norms[l].bv {
+            for (v, &b) in state.v.iter_mut().zip(bv.iter()) { *v += b; }
+        }
 
         self.compute_attention_cpu(l, pos, state);
 
