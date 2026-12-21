@@ -69,11 +69,14 @@ cargo test
 # 3. 3-Tier GPU + RAM + Direct NVMe MoE (Qwen3-30B-A3B 17.6 GB on a 6 GB GPU!)
 .\target\release\ssdllm.exe models\Qwen3-30B-A3B-Q4_0.gguf --gpu-layers 48 --direct-io --ram-expert-cache-mb 12000 -n 64
 
-# 4. Pack MoE experts into a contiguous 1-read .ssdexp file for Direct NVMe
-.\target\release\ssdllm.exe pack models\OLMoE-1B-7B-0924-Instruct-Q4_0.gguf models\olmoe.ssdexp
-.\target\release\ssdllm.exe models\OLMoE-1B-7B-0924-Instruct-Q4_0.gguf --gpu-layers 16 --direct-io --expert-cache-mb 512 --expert-pack models\olmoe.ssdexp
+# 4. Pack MoE experts into a contiguous 1-read .ssdexp file (or stripe across 2+ SSDs!)
+.\target\release\ssdllm.exe pack models\OLMoE-1B-7B-0924-Instruct-Q4_0.gguf models\olmoe_p0.ssdexp,F:\olmoe_p1.ssdexp
+.\target\release\ssdllm.exe models\OLMoE-1B-7B-0924-Instruct-Q4_0.gguf --gpu-layers 16 --direct-io --expert-cache-mb 512 --expert-pack models\olmoe_p0.ssdexp,F:\olmoe_p1.ssdexp
 
-# 5. Interactive multi-turn chat (persistent KV cache!)
+# 5. Lossless Speculative Decoding (`--draft <small.gguf> --draft-k 4`)
+.\target\release\ssdllm.exe models\Qwen2.5-3B-Instruct-Q4_K_M.gguf --gpu-layers 36 --draft models\Qwen2.5-0.5B-Instruct-Q4_K_M.gguf --draft-k 4 -n 128
+
+# 6. Interactive multi-turn chat (persistent KV cache + batched prefill!)
 .\target\release\ssdllm.exe chat models\OLMoE-1B-7B-0924-Instruct-Q4_0.gguf --gpu-layers 16
 
 # 6. Built-in Browser Chat UI + OpenAI-compatible HTTP server (with Prefix KV Caching!)

@@ -139,6 +139,7 @@ pub struct GpuEngine {
     layers: Vec<GpuLayer>,
 
     bg_out_norm: Option<wgpu::BindGroup>,
+    bg_out_norm_batch: Option<wgpu::BindGroup>,
     out_proj: Option<QuantBinding>,
 
     dim: usize,
@@ -538,14 +539,15 @@ impl GpuEngine {
         let mut buf_logits = None;
         let mut stage_logits = None;
         let mut bg_out_norm = None;
+        let mut bg_out_norm_batch = None;
         let mut out_proj = None;
         let mut has_output_head = false;
 
         if offload_output_head && QuantPipe::from_ggml(model.output.dtype).is_ok() {
-            let bl = make_f32_buf("logits", vocab_size);
+            let bl = make_f32_buf("logits", vocab_size * MAX_PREFILL_BATCH);
             let sl = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("stage_logits"),
-                size: (vocab_size * 4) as u64,
+                size: (vocab_size * MAX_PREFILL_BATCH * 4) as u64,
                 usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
@@ -553,6 +555,7 @@ impl GpuEngine {
             let op = bind_matrix(model.output.bytes, model.output.dtype, dim, vocab_size, &buf_xb, &bl, &mut vram_bytes)?;
 
             bg_out_norm = Some(make_4_bg(&device, &norm_layout, &u_norm, &buf_x, &b_onorm, &buf_xb));
+            bg_out_norm_batch = Some(make_4_bg(&device, &norm_batch_layout, &u_norm, &buf_x, &b_onorm, &buf_xb));
             out_proj = Some(op);
             buf_logits = Some(bl);
             stage_logits = Some(sl);
@@ -607,6 +610,7 @@ impl GpuEngine {
             bg_swiglu_batch,
             layers,
             bg_out_norm,
+            bg_out_norm_batch,
             out_proj,
             dim,
             kv_dim,
@@ -860,6 +864,114 @@ impl GpuEngine {
         self.queue.submit(Some(enc.finish()));
     }
 
+    /// Batched forward pass returning logits for ALL `batch_size` tokens in ONE GPU submit!
+    /// Powers **Lossless Speculative Decoding** (`--draft`): verifies `K + 1` tokens per weight read!
+    pub fn forward_batch_logits(
+        &self,
+        xs: &[f32],
+        start_pos: usize,
+        batch_size: usize,
+        logits_batch_out: &mut [f32],
+    ) -> bool {
+        if !self.has_output_head || self.n_gpu_layers != self.n_total_layers {
+            return false;
+        }
+        debug_assert!(batch_size >= 1 && batch_size <= MAX_PREFILL_BATCH);
+        debug_assert_eq!(xs.len(), batch_size * self.dim);
+        debug_assert_eq!(logits_batch_out.len(), batch_size * self.vocab_size);
+
+        self.queue.write_buffer(&self.buf_x, 0, f32_as_bytes(xs));
+        self.queue.write_buffer(
+            &self.u_pos,
+            0,
+            u32_as_bytes(&[start_pos as u32, batch_size as u32, 0, 0]),
+        );
+
+        let bs = batch_size as u32;
+        let rope_groups = (((self.dim / 2) + 255) / 256) as u32;
+        let dim_groups = ((self.dim + 255) / 256) as u32;
+        let kv_groups = ((self.kv_dim + 255) / 256) as u32;
+        let hid_groups = ((self.hidden_dim + 255) / 256) as u32;
+
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = enc.begin_compute_pass(&Default::default());
+            for layer in &self.layers {
+                pass.set_pipeline(&self.pipe_rmsnorm_batch);
+                pass.set_bind_group(0, &layer.bg_attn_norm_batch, &[]);
+                pass.dispatch_workgroups(bs, 1, 1);
+
+                self.dispatch_quant_batch(&mut pass, &layer.wq, self.dim);
+                self.dispatch_quant_batch(&mut pass, &layer.wk, self.kv_dim);
+                self.dispatch_quant_batch(&mut pass, &layer.wv, self.kv_dim);
+
+                if let Some(ref bg) = layer.bg_add_bq_batch {
+                    pass.set_pipeline(&self.pipe_vec_bias_batch);
+                    pass.set_bind_group(0, bg, &[]);
+                    pass.dispatch_workgroups(dim_groups, bs, 1);
+                }
+                if let Some(ref bg) = layer.bg_add_bk_batch {
+                    pass.set_pipeline(&self.pipe_vec_bias_batch);
+                    pass.set_bind_group(0, bg, &[]);
+                    pass.dispatch_workgroups(kv_groups, bs, 1);
+                }
+                if let Some(ref bg) = layer.bg_add_bv_batch {
+                    pass.set_pipeline(&self.pipe_vec_bias_batch);
+                    pass.set_bind_group(0, bg, &[]);
+                    pass.dispatch_workgroups(kv_groups, bs, 1);
+                }
+
+                pass.set_pipeline(&self.pipe_rope_kv_batch);
+                pass.set_bind_group(0, &layer.bg_rope_kv_batch, &[]);
+                pass.dispatch_workgroups(rope_groups, bs, 1);
+
+                pass.set_pipeline(&self.pipe_gqa_attn_batch);
+                pass.set_bind_group(0, &layer.bg_gqa_attn_batch, &[]);
+                pass.dispatch_workgroups(self.n_heads as u32, bs, 1);
+
+                self.dispatch_quant_batch(&mut pass, &layer.wo, self.dim);
+
+                pass.set_pipeline(&self.pipe_vec_add_batch);
+                pass.set_bind_group(0, &self.bg_add_xb2_batch, &[]);
+                pass.dispatch_workgroups(dim_groups, bs, 1);
+
+                pass.set_pipeline(&self.pipe_rmsnorm_batch);
+                pass.set_bind_group(0, &layer.bg_ffn_norm_batch, &[]);
+                pass.dispatch_workgroups(bs, 1, 1);
+
+                self.dispatch_quant_batch(&mut pass, &layer.w_gate, self.hidden_dim);
+                self.dispatch_quant_batch(&mut pass, &layer.w_up, self.hidden_dim);
+
+                pass.set_pipeline(&self.pipe_swiglu_batch);
+                pass.set_bind_group(0, &self.bg_swiglu_batch, &[]);
+                pass.dispatch_workgroups(hid_groups, bs, 1);
+
+                self.dispatch_quant_batch(&mut pass, &layer.w_down, self.dim);
+
+                pass.set_pipeline(&self.pipe_vec_add_batch);
+                pass.set_bind_group(0, &self.bg_add_xb_batch, &[]);
+                pass.dispatch_workgroups(dim_groups, bs, 1);
+            }
+
+            // Batched Output Norm + Output Head for all `batch_size` tokens!
+            pass.set_pipeline(&self.pipe_rmsnorm_batch);
+            pass.set_bind_group(0, self.bg_out_norm_batch.as_ref().unwrap(), &[]);
+            pass.dispatch_workgroups(bs, 1, 1);
+
+            self.dispatch_quant_batch(&mut pass, self.out_proj.as_ref().unwrap(), self.vocab_size);
+        }
+
+        let bl = self.buf_logits.as_ref().unwrap();
+        let sl = self.stage_logits.as_ref().unwrap();
+        let copy_bytes = (batch_size * self.vocab_size * 4) as u64;
+        enc.copy_buffer_to_buffer(bl, 0, sl, 0, copy_bytes);
+        self.queue.submit(Some(enc.finish()));
+        readback_staging(&self.device, sl, |bytes| {
+            logits_batch_out.copy_from_slice(&bytes_as_f32(bytes)[..batch_size * self.vocab_size]);
+        });
+        true
+    }
+
     /// Fast Zero-Readback Prefill for prompt tokens `0..N-2` when ALL layers are
     /// on GPU! Skips the expensive `output.weight` head AND skips waiting for a
     /// CPU readback — pipelining prompt tokens back-to-back on the GPU!
@@ -908,7 +1020,7 @@ impl GpuEngine {
             enc.copy_buffer_to_buffer(bl, 0, sl, 0, (self.vocab_size * 4) as u64);
             self.queue.submit(Some(enc.finish()));
             readback_staging(&self.device, sl, |bytes| {
-                logits_out.copy_from_slice(bytes_as_f32(bytes));
+                logits_out.copy_from_slice(&bytes_as_f32(bytes)[..self.vocab_size]);
             });
             true
         } else {

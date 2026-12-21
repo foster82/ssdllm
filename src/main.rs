@@ -65,7 +65,9 @@ fn print_help() {
     println!("      --expert-cache-mb <M|auto> Tier 1 MoE expert cache (default: auto for GPU, 512 for CPU)");
     println!("      --ram-expert-cache-mb <R>  Tier 2 RAM expert cache in GPU MoE mode (default: 2048)");
     println!("      --cache-policy <lru|lfu>   CPU MoE cache eviction policy (default: lru)");
-    println!("      --expert-pack <file>       Use pre-packed .ssdexp file for 1-read NVMe misses");
+    println!("      --expert-pack <f0[,f1..]>  Pre-packed .ssdexp file(s) (comma-separated for Multi-SSD Striping!)");
+    println!("      --draft <small.gguf>       Draft model for lossless Speculative Decoding");
+    println!("      --draft-k <K>              Draft tokens per speculative verify step (default: 4)");
     println!("      --no-think                 Skip <think> reasoning block on Qwen3 models");
     println!("      --port <P>                 HTTP server port for `serve` (default: 8080)");
 }
@@ -156,6 +158,8 @@ fn main() {
     let mut ram_expert_cache_mb: usize = 2048;
     let mut cache_policy = CachePolicy::Lru;
     let mut expert_pack: Option<PathBuf> = None;
+    let mut draft_path: Option<String> = None;
+    let mut draft_k: usize = 4;
     let mut no_think = false;
     let mut port: u16 = 8080;
 
@@ -257,6 +261,18 @@ fn main() {
                 i += 1;
                 if i < args.len() {
                     expert_pack = Some(PathBuf::from(&args[i]));
+                }
+            }
+            "--draft" => {
+                i += 1;
+                if i < args.len() {
+                    draft_path = Some(args[i].clone());
+                }
+            }
+            "--draft-k" => {
+                i += 1;
+                if i < args.len() {
+                    draft_k = args[i].parse::<usize>().expect("Invalid --draft-k").clamp(1, MAX_PREFILL_BATCH - 1);
                 }
             }
             "--port" => {
@@ -396,7 +412,13 @@ fn main() {
                     ram_expert_cache_mb,
                     gm.max_ram_experts,
                     if direct_io { "Tier 3 DIRECT NVMe" } else { "Tier 3 OS-buffered SSD" },
-                    if gm.using_ssd_pack { " (.ssdexp 1-read!)" } else { "" },
+                    if gm.ssd_pack_drives > 1 {
+                        format!(" (.ssdexp {}-SSD STRIPED!)", gm.ssd_pack_drives)
+                    } else if gm.using_ssd_pack {
+                        " (.ssdexp 1-read!)".to_string()
+                    } else {
+                        String::new()
+                    },
                     load_ms
                 );
             }
@@ -793,6 +815,180 @@ fn main() {
 
             let prefill_t0 = Instant::now();
             let total_steps = (prompt_tokens.len() + steps).min(effective_max_seq);
+
+            // --- SPECULATIVE DECODING PATH (`--draft <small.gguf>`) ---
+            if let Some(ref dpath) = draft_path {
+                if cfg.is_moe() || gpu.as_ref().map(|g| g.n_gpu_layers != cfg.n_layers || !g.has_output_head).unwrap_or(true) {
+                    eprintln!("Speculative decoding requires a full-GPU dense target model (`--gpu-layers <all>`).");
+                    std::process::exit(1);
+                }
+                let t_draft_load = Instant::now();
+                let draft_gguf = GgufFile::open(dpath).unwrap_or_else(|e| {
+                    eprintln!("Failed to open draft model {dpath}: {e}");
+                    std::process::exit(1);
+                });
+                let draft_model = LlamaModel::from_gguf(&draft_gguf, 2048).expect("Failed to load draft model");
+                let mut draft_state = RunState::new(&draft_model.config);
+                let draft_gpu = GpuEngine::new(&draft_model, draft_model.config.n_layers, true)
+                    .expect("Failed to initialize draft GPU engine");
+                println!(
+                    "Speculative: Draft {} ({:.2} GB VRAM, k={}) loaded in {:.0} ms",
+                    dpath,
+                    draft_gpu.vram_bytes as f64 / 1e9,
+                    draft_k,
+                    t_draft_load.elapsed().as_secs_f64() * 1000.0
+                );
+
+                let g = gpu.as_ref().unwrap();
+                // 1. Batched prefill BOTH target & draft models on `prompt_tokens[0..N-1]`
+                let n_pre = prompt_tokens.len().saturating_sub(1);
+                let mut pos = 0usize;
+                let mut t_batch = Vec::with_capacity(MAX_PREFILL_BATCH * cfg.dim);
+                let mut d_batch = Vec::with_capacity(MAX_PREFILL_BATCH * draft_model.config.dim);
+                while pos < n_pre {
+                    let bs = (n_pre - pos).min(MAX_PREFILL_BATCH);
+                    t_batch.clear();
+                    d_batch.clear();
+                    for k in 0..bs {
+                        model.embed_token_only(prompt_tokens[pos + k], &mut state);
+                        t_batch.extend_from_slice(&state.x);
+                        draft_model.embed_token_only(prompt_tokens[pos + k], &mut draft_state);
+                        d_batch.extend_from_slice(&draft_state.x);
+                    }
+                    g.prefill_batch(&t_batch, pos, bs);
+                    draft_gpu.prefill_batch(&d_batch, pos, bs);
+                    pos += bs;
+                }
+                prefill_time = prefill_t0.elapsed().as_secs_f64();
+                let dec_t0 = Instant::now();
+
+                // 2. Speculative Draft -> Batched Verify -> Exact Acceptance Loop!
+                let mut cur_tok = prompt_tokens[pos];
+                let mut prev_tok = if pos > 0 { Some(prompt_tokens[pos - 1]) } else { None };
+                let mut verify_logits = vec![0.0f32; (draft_k + 1) * cfg.vocab_size];
+                let mut total_drafted = 0usize;
+                let mut total_accepted = 0usize;
+                let mut verify_steps = 0usize;
+
+                while pos < total_steps && generated < steps {
+                    let k = draft_k.min(total_steps - pos - 1).min(steps - generated);
+                    if k == 0 {
+                        // Final single token
+                        model.embed_token_only(cur_tok, &mut state);
+                        g.run_forward(&state.x, pos, &mut state.xb, &mut state.logits);
+                        let next_tok = sample_argmax(&state.logits);
+                        if !tok.is_stop_token(next_tok) {
+                            print!("{}", tok.decode_piece(next_tok, prev_tok));
+                            let _ = io::stdout().flush();
+                            generated += 1;
+                        }
+                        break;
+                    }
+
+                    // Draft K tokens on the tiny fast draft model!
+                    let mut drafted = Vec::with_capacity(k);
+                    let mut d_tok = cur_tok;
+                    for d_i in 0..k {
+                        draft_model.embed_token_only(d_tok, &mut draft_state);
+                        draft_gpu.run_forward(&draft_state.x, pos + d_i, &mut draft_state.xb, &mut draft_state.logits);
+                        let next_d = sample_argmax(&draft_state.logits);
+                        drafted.push(next_d);
+                        d_tok = next_d;
+                    }
+                    total_drafted += k;
+
+                    // Verify `[cur_tok, drafted[0..k]]` in ONE batched Target GPU pass!
+                    let bs = k + 1;
+                    t_batch.clear();
+                    model.embed_token_only(cur_tok, &mut state);
+                    t_batch.extend_from_slice(&state.x);
+                    for &dt in &drafted {
+                        model.embed_token_only(dt, &mut state);
+                        t_batch.extend_from_slice(&state.x);
+                    }
+                    g.forward_batch_logits(&t_batch, pos, bs, &mut verify_logits[..bs * cfg.vocab_size]);
+                    verify_steps += 1;
+
+                    // Exact lossless greedy verification (100% bit-exact with target model!)
+                    let mut all_accepted = true;
+                    let mut stop_hit = false;
+                    for i in 0..k {
+                        let t_logits = &verify_logits[i * cfg.vocab_size..(i + 1) * cfg.vocab_size];
+                        let target_tok = sample_argmax(t_logits);
+                        if target_tok == drafted[i] {
+                            total_accepted += 1;
+                            if tok.is_stop_token(target_tok) {
+                                stop_hit = true;
+                                break;
+                            }
+                            print!("{}", tok.decode_piece(target_tok, prev_tok));
+                            let _ = io::stdout().flush();
+                            prev_tok = Some(cur_tok);
+                            cur_tok = target_tok;
+                            pos += 1;
+                            generated += 1;
+                        } else {
+                            // Reject remaining draft tokens (O(1) KV cache rollback!) & emit exact target token!
+                            all_accepted = false;
+                            if tok.is_stop_token(target_tok) {
+                                stop_hit = true;
+                                break;
+                            }
+                            print!("{}", tok.decode_piece(target_tok, prev_tok));
+                            let _ = io::stdout().flush();
+                            prev_tok = Some(cur_tok);
+                            cur_tok = target_tok;
+                            pos += 1;
+                            generated += 1;
+                            break;
+                        }
+                    }
+                    if stop_hit || generated >= steps || pos >= total_steps {
+                        break;
+                    }
+                    if all_accepted {
+                        // All K drafted tokens matched -> emit FREE BONUS token from slot `k`!
+                        let bonus_logits = &verify_logits[k * cfg.vocab_size..(k + 1) * cfg.vocab_size];
+                        let bonus_tok = sample_argmax(bonus_logits);
+                        if tok.is_stop_token(bonus_tok) {
+                            break;
+                        }
+                        // Sync draft KV cache at `pos` (which holds `drafted[k-1]`) before next step
+                        draft_model.embed_token_only(cur_tok, &mut draft_state);
+                        draft_gpu.run_prefill_only(&draft_state.x, pos);
+                        print!("{}", tok.decode_piece(bonus_tok, prev_tok));
+                        let _ = io::stdout().flush();
+                        prev_tok = Some(cur_tok);
+                        cur_tok = bonus_tok;
+                        pos += 1;
+                        generated += 1;
+                    }
+                }
+
+                let decode_secs = dec_t0.elapsed().as_secs_f64();
+                println!("\n--------------------------------------------------");
+                println!(
+                    "Prefill:     {} tokens in {:.2} s ({:.2} tok/s)",
+                    prompt_tokens.len(),
+                    prefill_time,
+                    prompt_tokens.len() as f64 / prefill_time.max(1e-6)
+                );
+                println!(
+                    "Decode:      {} tokens in {:.2} s ({:.2} tok/s)",
+                    generated,
+                    decode_secs,
+                    generated as f64 / decode_secs.max(1e-6)
+                );
+                println!(
+                    "Speculative: drafted {} | accepted {} ({:.1}% accept!) | {:.2} tok/verify ({} target passes)",
+                    total_drafted,
+                    total_accepted,
+                    if total_drafted > 0 { (total_accepted as f64 / total_drafted as f64) * 100.0 } else { 0.0 },
+                    generated as f64 / verify_steps.max(1) as f64,
+                    verify_steps
+                );
+                return;
+            }
 
             // Fast Batched GPU Prefill (Dense: up to 8 tokens/weight-read; 3-Tier MoE: expert-grouped!)
             let mut start_pos = 0usize;

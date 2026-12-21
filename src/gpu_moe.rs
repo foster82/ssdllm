@@ -157,6 +157,7 @@ pub struct GpuMoeEngine {
     nvme_loader: ExpertCache,
     packed_loader: Option<AsyncPackedExpertLoader>,
     pub using_ssd_pack: bool,
+    pub ssd_pack_drives: usize,
 
     dim: usize,
     q_dim: usize,
@@ -774,6 +775,7 @@ impl GpuMoeEngine {
             None => None,
         };
         let using_ssd_pack = packed_loader.is_some();
+        let ssd_pack_drives = packed_loader.as_ref().map(|p| p.num_drives()).unwrap_or(0);
 
         Ok(Self {
             adapter_name,
@@ -838,6 +840,7 @@ impl GpuMoeEngine {
             nvme_loader,
             packed_loader,
             using_ssd_pack,
+            ssd_pack_drives,
             dim,
             q_dim,
             kv_dim,

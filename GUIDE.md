@@ -416,3 +416,17 @@ In v0.4.0 we attacked the three remaining GPU hardware bottlenecks — **quantiz
 
 ### 3. Hardware Engineering Lesson — Why Unpacked `f16` `Q4_1` SoA Beat Native `Q4_K` on GPU
 - We implemented and benchmarked a native 144-byte `Q4_K` WGSL kernel (`18 B/32 weights` vs `20 B/32 weights` for `f16` `Q4_1` SoA). Although it saved ~150 MB VRAM, decoding the 6-bit packed scales inside the inner loop required 4 header loads + branching bit-unpacking per word, dropping `Qwen2.5-3B` from **`50.93 -> 35.13 tok/s`**. Keeping `f16` `Q4_1` SoA (1 single `unpack2x16float` load, 0 branches) gave **+45% higher real-world throughput**!
+
+---
+
+## Milestone 12 (v1.1.0) — Multi-SSD `.ssdexp` Striping & Lossless Speculative Decoding
+
+### 1. Multi-SSD `.ssdexp` Striping (`C:` NVMe + `F:` SATA SSD in Parallel!)
+- **How it works:** Passing comma-separated paths to `ssdllm pack` and `--expert-pack` (e.g. `models\m_p0.ssdexp,F:\m_p1.ssdexp`) stripes MoE experts round-robin (`drive = (layer * n_experts + expert) % num_drives`) across multiple physical SSDs.
+- **Parallel Direct I/O:** `AsyncPackedExpertLoader` spawns **1 dedicated Direct-I/O reader thread per SSD** (`ssdexp-drive-0`, `ssdexp-drive-1`, ...), feeding a shared result channel so cold expert misses read from multiple physical drives simultaneously (backward-compatible with single-drive `SSDEXP02` files!).
+- **Verified on `C:` Crucial P3 NVMe + `F:` EDILOCA SATA SSD:** Bit-exact OLMoE output with `32.9%` of I/O overlapped across drives even with `0 MB` Tier 2 RAM cache.
+
+### 2. Lossless Speculative Decoding (`--draft <small.gguf> --draft-k 4`)
+- **How it works:** Added `GpuEngine::forward_batch_logits` to verify `[cur_tok, draft_0..draft_{K-1}]` (`K + 1` tokens) in **ONE single batched GPU forward pass** of the target model (reading the target model's weights once for all `K + 1` tokens).
+- **O(1) KV Cache Rollback:** Because our GPU KV cache is explicitly indexed by `pos`, rejecting mismatched draft tokens requires zero memory copying — the next step simply overwrites the rejected positions.
+- **Verified:** Self-drafting `TinyLlama-1.1B` (`k = 4`) achieved **100.0% acceptance (`52/52` drafted)**, **`4.92` tokens per target pass** (64 bit-exact tokens from just 13 target passes!).

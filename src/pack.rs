@@ -38,13 +38,17 @@ pub struct PackHeader {
     pub down_dtypes: Vec<GgmlType>,
     pub down_bytes: Vec<usize>,
     pub slot_aligned_bytes: usize,
+    pub stripe_count: usize,
+    pub stripe_idx: usize,
 }
 
-/// Packs all MoE experts from `gguf_path` into a contiguous, 4096-byte-aligned,
-/// pre-packed GPU SoA `.ssdexp` file at `out_path`.
-pub fn pack_moe_experts<P1: AsRef<Path>, P2: AsRef<Path>>(
+/// Packs all MoE experts from `gguf_path` into one or more comma-separated,
+/// contiguous, 4096-byte-aligned GPU SoA `.ssdexp` files (Multi-SSD Striping!).
+/// Example (2-drive stripe across C: NVMe + F: SATA SSD):
+///   `ssdllm pack models/model.gguf models/m_p0.ssdexp,F:\m_p1.ssdexp`
+pub fn pack_moe_experts<P1: AsRef<Path>>(
     gguf_path: P1,
-    out_path: P2,
+    out_spec: &str,
 ) -> Result<(), String> {
     let t0 = Instant::now();
     let gguf = GgufFile::open(gguf_path.as_ref())?;
@@ -79,12 +83,24 @@ pub fn pack_moe_experts<P1: AsRef<Path>, P2: AsRef<Path>>(
     let raw_slot = gate_bytes + up_bytes + max_down_bytes;
     let slot_aligned_bytes = ((raw_slot + SECTOR_SIZE - 1) / SECTOR_SIZE) * SECTOR_SIZE;
 
+    let out_paths: Vec<&str> = out_spec
+        .split(',')
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if out_paths.is_empty() {
+        return Err("No output .ssdexp path provided".to_string());
+    }
+    let stripe_count = out_paths.len();
+
     println!(
-        "Packing {} layers x {} experts ({} total) -> {}",
+        "Packing {} layers x {} experts ({} total) -> {} ({} drive{})",
         n_layers,
         n_experts,
         n_layers * n_experts,
-        out_path.as_ref().display()
+        out_spec,
+        stripe_count,
+        if stripe_count > 1 { "s STRIPED!" } else { "" }
     );
     println!(
         "Each expert: gate={:.2} MB + up={:.2} MB + down<={:.2} MB => 4096B-aligned slot = {:.2} MB",
@@ -94,30 +110,34 @@ pub fn pack_moe_experts<P1: AsRef<Path>, P2: AsRef<Path>>(
         slot_aligned_bytes as f64 / 1e6
     );
 
-    let out_file = File::create(out_path.as_ref())
-        .map_err(|e| format!("Failed to create {}: {e}", out_path.as_ref().display()))?;
-    let mut w = BufWriter::with_capacity(4 * 1024 * 1024, out_file);
-
-    // Write 4096-byte sector-aligned header
-    let mut hdr = vec![0u8; SECTOR_SIZE];
-    hdr[0..8].copy_from_slice(MAGIC);
-    hdr[8..12].copy_from_slice(&(n_layers as u32).to_le_bytes());
-    hdr[12..16].copy_from_slice(&(n_experts as u32).to_le_bytes());
-    hdr[16..20].copy_from_slice(&(gate_bytes as u32).to_le_bytes());
-    hdr[20..24].copy_from_slice(&(up_bytes as u32).to_le_bytes());
-    hdr[24..32].copy_from_slice(&(slot_aligned_bytes as u64).to_le_bytes());
-    for l in 0..n_layers {
-        let base = 32 + l * 8;
-        hdr[base..base + 4].copy_from_slice(&(down_dtypes[l] as u32).to_le_bytes());
-        hdr[base + 4..base + 8].copy_from_slice(&(down_bytes[l] as u32).to_le_bytes());
+    let mut writers: Vec<BufWriter<File>> = Vec::with_capacity(stripe_count);
+    for (s_idx, p) in out_paths.iter().enumerate() {
+        let out_file = File::create(p).map_err(|e| format!("Failed to create {p}: {e}"))?;
+        let mut w = BufWriter::with_capacity(4 * 1024 * 1024, out_file);
+        let mut hdr = vec![0u8; SECTOR_SIZE];
+        hdr[0..8].copy_from_slice(MAGIC);
+        hdr[8..12].copy_from_slice(&(n_layers as u32).to_le_bytes());
+        hdr[12..16].copy_from_slice(&(n_experts as u32).to_le_bytes());
+        hdr[16..20].copy_from_slice(&(gate_bytes as u32).to_le_bytes());
+        hdr[20..24].copy_from_slice(&(up_bytes as u32).to_le_bytes());
+        hdr[24..32].copy_from_slice(&(slot_aligned_bytes as u64).to_le_bytes());
+        for l in 0..n_layers {
+            let base = 32 + l * 8;
+            hdr[base..base + 4].copy_from_slice(&(down_dtypes[l] as u32).to_le_bytes());
+            hdr[base + 4..base + 8].copy_from_slice(&(down_bytes[l] as u32).to_le_bytes());
+        }
+        // Store multi-SSD stripe metadata in reserved tail of the 4096B header (backward-compatible!)
+        hdr[4088..4092].copy_from_slice(&(stripe_count as u32).to_le_bytes());
+        hdr[4092..4096].copy_from_slice(&(s_idx as u32).to_le_bytes());
+        w.write_all(&hdr).map_err(|e| format!("Header write failed: {e}"))?;
+        writers.push(w);
     }
-    w.write_all(&hdr).map_err(|e| format!("Header write failed: {e}"))?;
 
-    // Stream and repack every expert into contiguous 4096-aligned slots
+    // Stream and repack every expert round-robin across all stripe drives
     let mut g_buf = Vec::new();
     let mut u_buf = Vec::new();
     let mut d_buf = Vec::new();
-    let mut pad_zeros = vec![0u8; slot_aligned_bytes];
+    let pad_zeros = vec![0u8; slot_aligned_bytes];
 
     for l in 0..n_layers {
         let (gi, g_all) = gguf.tensor_bytes(&format!("blk.{l}.ffn_gate_exps.weight"))?;
@@ -138,6 +158,8 @@ pub fn pack_moe_experts<P1: AsRef<Path>, P2: AsRef<Path>>(
             let written = gb.len() + ub.len() + db.len();
             let pad = slot_aligned_bytes - written;
 
+            let global_idx = l * n_experts + e;
+            let w = &mut writers[global_idx % stripe_count];
             w.write_all(gb).map_err(|e| e.to_string())?;
             w.write_all(ub).map_err(|e| e.to_string())?;
             w.write_all(db).map_err(|e| e.to_string())?;
@@ -145,11 +167,12 @@ pub fn pack_moe_experts<P1: AsRef<Path>, P2: AsRef<Path>>(
                 w.write_all(&pad_zeros[..pad]).map_err(|e| e.to_string())?;
             }
         }
-        pad_zeros[0] = 0; // keep compiler happy
     }
-    w.flush().map_err(|e| e.to_string())?;
+    for w in &mut writers {
+        w.flush().map_err(|e| e.to_string())?;
+    }
 
-    let total_gb = (SECTOR_SIZE + n_layers * n_experts * slot_aligned_bytes) as f64 / 1e9;
+    let total_gb = (SECTOR_SIZE * stripe_count + n_layers * n_experts * slot_aligned_bytes) as f64 / 1e9;
     println!(
         "Done! Wrote {:.2} GB in {:.2} s ({:.2} GB/s)",
         total_gb,
@@ -194,6 +217,10 @@ impl PackedExpertReader {
             down_bytes.push(db);
         }
 
+        let raw_sc = u32::from_le_bytes(hdr[4088..4092].try_into().unwrap()) as usize;
+        let stripe_count = if raw_sc == 0 { 1 } else { raw_sc };
+        let stripe_idx = u32::from_le_bytes(hdr[4092..4096].try_into().unwrap()) as usize;
+
         let io_buf = AlignedBuffer::new(slot_aligned_bytes);
         Ok(Self {
             header: PackHeader {
@@ -204,6 +231,8 @@ impl PackedExpertReader {
                 down_dtypes,
                 down_bytes,
                 slot_aligned_bytes,
+                stripe_count,
+                stripe_idx,
             },
             file,
             io_buf,
@@ -217,8 +246,9 @@ impl PackedExpertReader {
         key: ExpertKey,
     ) -> (Vec<u32>, Vec<u32>, Vec<u32>, GgmlType, usize, f64) {
         let t0 = Instant::now();
-        let slot_idx = key.layer * self.header.n_experts + key.expert;
-        let offset = (SECTOR_SIZE + slot_idx * self.header.slot_aligned_bytes) as u64;
+        let global_idx = key.layer * self.header.n_experts + key.expert;
+        let local_slot = global_idx / self.header.stripe_count;
+        let offset = (SECTOR_SIZE + local_slot * self.header.slot_aligned_bytes) as u64;
         self.file
             .seek(SeekFrom::Start(offset))
             .expect(".ssdexp seek failed");
@@ -267,54 +297,97 @@ pub struct PackedLoadedMsg {
     pub io_secs: f64,
 }
 
-/// Async background thread wrapper around `PackedExpertReader` — combines
-/// **1-read `.ssdexp` speed (2.8x faster NVMe)** with **async compute overlap**!
+/// Multi-SSD Striped Async Direct-I/O Loader!
+/// Spawns **1 dedicated Direct-I/O worker thread per SSD** (e.g. `C:` NVMe + `F:` SATA SSD),
+/// routing each expert `(layer, expert)` to `drive = (layer * n_experts + expert) % num_drives`
+/// so multiple physical SSDs read cold experts simultaneously in parallel!
 pub struct AsyncPackedExpertLoader {
-    req_tx: Option<Sender<(ExpertKey, f32)>>,
+    req_txs: Vec<Option<Sender<(ExpertKey, f32)>>>,
     res_rx: Receiver<PackedLoadedMsg>,
-    worker: Option<JoinHandle<()>>,
+    workers: Vec<JoinHandle<()>>,
+    n_experts: usize,
 }
 
 impl AsyncPackedExpertLoader {
-    pub fn open<P: AsRef<Path>>(path: P, direct_io: bool) -> Result<Self, String> {
-        let mut reader = PackedExpertReader::open(path, direct_io)?;
-        let (req_tx, req_rx) = mpsc::channel::<(ExpertKey, f32)>();
-        let (res_tx, res_rx) = mpsc::channel::<PackedLoadedMsg>();
+    pub fn open<P: AsRef<Path>>(path_spec: P, direct_io: bool) -> Result<Self, String> {
+        let spec_str = path_spec.as_ref().to_string_lossy();
+        let paths: Vec<&str> = spec_str
+            .split(',')
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if paths.is_empty() {
+            return Err("Empty --expert-pack path".to_string());
+        }
 
-        let worker = thread::Builder::new()
-            .name("ssdexp-nvme-loader".into())
-            .spawn(move || {
-                while let Ok((key, weight)) = req_rx.recv() {
-                    let (gate, up, down, down_dtype, bytes_read, io_secs) =
-                        reader.read_expert_soa(key);
-                    if res_tx
-                        .send(PackedLoadedMsg {
-                            key,
-                            weight,
-                            gate,
-                            up,
-                            down,
-                            down_dtype,
-                            bytes_read,
-                            io_secs,
-                        })
-                        .is_err()
-                    {
-                        break;
+        let (res_tx, res_rx) = mpsc::channel::<PackedLoadedMsg>();
+        let mut req_txs = Vec::with_capacity(paths.len());
+        let mut workers = Vec::with_capacity(paths.len());
+        let mut n_experts = 0usize;
+
+        for (idx, p) in paths.iter().enumerate() {
+            let mut reader = PackedExpertReader::open(p, direct_io)?;
+            if reader.header.stripe_count != paths.len() {
+                return Err(format!(
+                    "{p} was packed for {} stripe(s), but {} path(s) were passed to --expert-pack",
+                    reader.header.stripe_count,
+                    paths.len()
+                ));
+            }
+            if reader.header.stripe_idx != idx {
+                return Err(format!(
+                    "{p} is stripe #{}, expected stripe #{} (check path order!)",
+                    reader.header.stripe_idx, idx
+                ));
+            }
+            n_experts = reader.header.n_experts;
+
+            let (req_tx, req_rx) = mpsc::channel::<(ExpertKey, f32)>();
+            let tx_clone = res_tx.clone();
+            let worker = thread::Builder::new()
+                .name(format!("ssdexp-drive-{idx}"))
+                .spawn(move || {
+                    while let Ok((key, weight)) = req_rx.recv() {
+                        let (gate, up, down, down_dtype, bytes_read, io_secs) =
+                            reader.read_expert_soa(key);
+                        if tx_clone
+                            .send(PackedLoadedMsg {
+                                key,
+                                weight,
+                                gate,
+                                up,
+                                down,
+                                down_dtype,
+                                bytes_read,
+                                io_secs,
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
                     }
-                }
-            })
-            .map_err(|e| format!("Failed to spawn .ssdexp I/O thread: {e}"))?;
+                })
+                .map_err(|e| format!("Failed to spawn .ssdexp I/O thread {idx}: {e}"))?;
+
+            req_txs.push(Some(req_tx));
+            workers.push(worker);
+        }
 
         Ok(Self {
-            req_tx: Some(req_tx),
+            req_txs,
             res_rx,
-            worker: Some(worker),
+            workers,
+            n_experts,
         })
     }
 
+    pub fn num_drives(&self) -> usize {
+        self.req_txs.len()
+    }
+
     pub fn enqueue(&self, key: ExpertKey, weight: f32) {
-        self.req_tx
+        let drive = (key.layer * self.n_experts + key.expert) % self.req_txs.len();
+        self.req_txs[drive]
             .as_ref()
             .unwrap()
             .send((key, weight))
@@ -333,8 +406,10 @@ impl AsyncPackedExpertLoader {
 
 impl Drop for AsyncPackedExpertLoader {
     fn drop(&mut self) {
-        self.req_tx.take();
-        if let Some(h) = self.worker.take() {
+        for tx in &mut self.req_txs {
+            tx.take();
+        }
+        for h in self.workers.drain(..) {
             let _ = h.join();
         }
     }
