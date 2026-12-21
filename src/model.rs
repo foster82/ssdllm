@@ -425,6 +425,35 @@ impl<'a> LlamaModel<'a> {
         self.compute_logits_cpu(state);
     }
 
+    /// Runs ONLY dense layers `layer_start..layer_end` on CPU (powers CPU-only cluster workers!).
+    pub fn forward_layer_range_cpu(
+        &self,
+        layer_start: usize,
+        layer_end: usize,
+        pos: usize,
+        state: &mut RunState,
+    ) {
+        let end = layer_end.min(self.config.n_layers);
+        for l in layer_start..end {
+            let ml = &self.mmap_layers[l];
+            let wg = ml.w_gate.as_ref().unwrap();
+            let wu = ml.w_up.as_ref().unwrap();
+            let wd = ml.w_down.as_ref().unwrap();
+            let weights = LayerWeights {
+                attn_norm: &self.layer_norms[l].attn_norm,
+                wq: TensorView { bytes: ml.wq.bytes, dtype: ml.wq.dtype },
+                wk: TensorView { bytes: ml.wk.bytes, dtype: ml.wk.dtype },
+                wv: TensorView { bytes: ml.wv.bytes, dtype: ml.wv.dtype },
+                wo: TensorView { bytes: ml.wo.bytes, dtype: ml.wo.dtype },
+                ffn_norm: &self.layer_norms[l].ffn_norm,
+                w_gate: TensorView { bytes: wg.bytes, dtype: wg.dtype },
+                w_up: TensorView { bytes: wu.bytes, dtype: wu.dtype },
+                w_down: TensorView { bytes: wd.bytes, dtype: wd.dtype },
+            };
+            self.compute_layer_cpu(l, &weights, pos, state);
+        }
+    }
+
     /// Looks up the token embedding into `state.x` (shared with `GpuMoeEngine`).
     pub fn embed_token_only(&self, token: u32, state: &mut RunState) {
         self.embed_token(token, state);

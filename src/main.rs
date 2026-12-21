@@ -6,6 +6,7 @@
 //! - `ssdllm serve <model.gguf> [options]`   OpenAI-compatible HTTP server (`/v1/chat/completions`)
 //! - `ssdllm pack <in.gguf> <out.ssdexp>`    Repack MoE experts into contiguous 4096B-aligned GPU SoA format
 
+mod cluster;
 mod gguf;
 mod gpu;
 mod gpu_moe;
@@ -39,6 +40,7 @@ enum Command {
     Run,
     Chat,
     Serve,
+    Worker,
 }
 
 fn print_help() {
@@ -48,6 +50,7 @@ fn print_help() {
     println!("  ssdllm [run] <model.gguf> [options]       Run single prompt & benchmark");
     println!("  ssdllm chat  <model.gguf> [options]       Interactive multi-turn chat");
     println!("  ssdllm serve <model.gguf> [options]       Web Chat UI + OpenAI HTTP API");
+    println!("  ssdllm worker <model.gguf> [options]      Distributed LAN cluster worker node");
     println!("  ssdllm pack  <model.gguf> <out.ssdexp>    Pack MoE experts for 1-read NVMe");
     println!("  ssdllm pull  <hf-repo> <file.gguf>        Download a GGUF model from Hugging Face");
     println!();
@@ -69,7 +72,9 @@ fn print_help() {
     println!("      --draft <small.gguf>       Draft model for lossless Speculative Decoding");
     println!("      --draft-k <K>              Draft tokens per speculative verify step (default: 4)");
     println!("      --no-think                 Skip <think> reasoning block on Qwen3 models");
-    println!("      --port <P>                 HTTP server port for `serve` (default: 8080)");
+    println!("      --layers <START..END>      Layer slice for cluster mode (e.g. 0..18 or 18..36)");
+    println!("      --workers <ip:port,...>    Remote cluster worker(s) for pipeline parallelism");
+    println!("      --port <P>                 Port for `serve` (8080) or `worker` (9001)");
 }
 
 fn main() {
@@ -134,6 +139,10 @@ fn main() {
                 cmd = Command::Serve;
                 i = 2;
             }
+            "worker" => {
+                cmd = Command::Worker;
+                i = 2;
+            }
             "--help" | "-h" => {
                 print_help();
                 return;
@@ -161,7 +170,9 @@ fn main() {
     let mut draft_path: Option<String> = None;
     let mut draft_k: usize = 4;
     let mut no_think = false;
-    let mut port: u16 = 8080;
+    let mut port: u16 = if cmd == Command::Worker { 9001 } else { 8080 };
+    let mut layer_range: Option<(usize, usize)> = None;
+    let mut worker_addrs: Vec<String> = Vec::new();
 
     while i < args.len() {
         match args[i].as_str() {
@@ -275,6 +286,29 @@ fn main() {
                     draft_k = args[i].parse::<usize>().expect("Invalid --draft-k").clamp(1, MAX_PREFILL_BATCH - 1);
                 }
             }
+            "--layers" => {
+                i += 1;
+                if i < args.len() {
+                    let s = &args[i];
+                    let (a, b) = s.split_once("..").unwrap_or_else(|| {
+                        eprintln!("Invalid --layers '{s}'. Expected START..END (e.g. 18..36)");
+                        std::process::exit(1);
+                    });
+                    let start: usize = a.parse().expect("Invalid --layers start");
+                    let end: usize = b.parse().expect("Invalid --layers end");
+                    layer_range = Some((start, end));
+                }
+            }
+            "--workers" => {
+                i += 1;
+                if i < args.len() {
+                    worker_addrs = args[i]
+                        .split(',')
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                }
+            }
             "--port" => {
                 i += 1;
                 if i < args.len() {
@@ -356,12 +390,67 @@ fn main() {
         None
     };
 
+    let (local_start, local_end) = if cmd == Command::Worker {
+        layer_range.unwrap_or((cfg.n_layers / 2, cfg.n_layers))
+    } else if !worker_addrs.is_empty() {
+        let (_, end) = layer_range.unwrap_or((0, gpu_layers.min(cfg.n_layers)));
+        (0, end.min(cfg.n_layers))
+    } else {
+        (0, cfg.n_layers)
+    };
+
     let gpu = if !cfg.is_moe() && gpu_layers > 0 {
-        let offload_head = gpu_layers >= cfg.n_layers;
-        Some(GpuEngine::new(&model, gpu_layers, offload_head).unwrap_or_else(|e| {
-            eprintln!("GPU init failed: {e}");
+        if cmd == Command::Worker {
+            Some(
+                GpuEngine::new_range(&model, local_start, local_end, false).unwrap_or_else(|e| {
+                    eprintln!("Worker GPU init failed: {e}");
+                    std::process::exit(1);
+                }),
+            )
+        } else if !worker_addrs.is_empty() {
+            Some(
+                GpuEngine::new_range(&model, 0, local_end, true).unwrap_or_else(|e| {
+                    eprintln!("Coordinator GPU init failed: {e}");
+                    std::process::exit(1);
+                }),
+            )
+        } else {
+            let offload_head = gpu_layers >= cfg.n_layers;
+            Some(GpuEngine::new(&model, gpu_layers, offload_head).unwrap_or_else(|e| {
+                eprintln!("GPU init failed: {e}");
+                std::process::exit(1);
+            }))
+        }
+    } else {
+        None
+    };
+
+    if cmd == Command::Worker {
+        if let Err(e) = cluster::run_worker(
+            port,
+            local_start,
+            local_end,
+            &model,
+            gpu.as_ref(),
+            &mut state,
+        ) {
+            eprintln!("Worker error: {e}");
             std::process::exit(1);
-        }))
+        }
+        return;
+    }
+
+    let mut cluster_client = if !worker_addrs.is_empty() {
+        let cl = cluster::ClusterClient::connect(&worker_addrs, local_end, cfg.n_layers, cfg.dim)
+            .unwrap_or_else(|e| {
+                eprintln!("Cluster init failed: {e}");
+                std::process::exit(1);
+            });
+        println!(
+            "Cluster:    Local [0..{local_end}] -> {} (f16 LAN Pipeline Parallel!)",
+            cl.summary()
+        );
+        Some(cl)
     } else {
         None
     };
@@ -508,7 +597,26 @@ fn main() {
                             dstats: &mut StreamStats,
                             mstats: &mut MoeStats,
                             gpu_moe: &mut Option<GpuMoeEngine>| {
-        if cfg.is_moe() {
+        if let Some(ref mut cl) = cluster_client {
+            model.embed_token_only(token, state);
+            if let Some(ref g) = gpu {
+                g.run_slice(&state.x, pos, &mut state.xb);
+                state.x.copy_from_slice(&state.xb);
+            } else if local_end > 0 {
+                model.forward_layer_range_cpu(0, local_end, pos, state);
+            }
+            cl.forward_workers(&mut state.x, pos, 1)
+                .expect("Cluster worker forward failed");
+            if need_logits {
+                let ran_gpu_head = gpu
+                    .as_ref()
+                    .map(|g| g.run_output_head(&state.x, &mut state.logits))
+                    .unwrap_or(false);
+                if !ran_gpu_head {
+                    model.compute_logits_only_cpu(state);
+                }
+            }
+        } else if cfg.is_moe() {
             if let Some(ref mut gm) = gpu_moe {
                 model.embed_token_only(token, state);
                 let got_logits = gm.forward_all_layers(
@@ -541,6 +649,7 @@ fn main() {
     };
 
     match cmd {
+        Command::Worker => unreachable!(),
         Command::Serve => {
             let model_name = std::path::Path::new(&model_path)
                 .file_name()

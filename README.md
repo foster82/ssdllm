@@ -91,7 +91,13 @@ cargo test
 #   POST /v1/completions
 #   POST /v1/embeddings        (L2-normalized GPU hidden-state embeddings!)
 
-# 7. Download any GGUF model from Hugging Face in one command
+# 7. Distributed Multi-PC LAN Cluster (`ssdllm worker` + `--workers`, Pipeline Parallel!)
+# On PC 2 (Worker): serves layers 18..36 over LAN (only 4-8 KB f16 per token!)
+.\target\release\ssdllm.exe worker models\Qwen2.5-3B-Instruct-Q4_K_M.gguf --layers 18..36 --gpu-layers 18 --port 9001
+# On PC 1 (Coordinator): serves layers 0..18 + output head + Web UI/API
+.\target\release\ssdllm.exe serve models\Qwen2.5-3B-Instruct-Q4_K_M.gguf --layers 0..18 --gpu-layers 18 --workers 192.168.1.50:9001 --port 8080
+
+# 8. Download any GGUF model from Hugging Face in one command
 .\target\release\ssdllm.exe pull bartowski/Llama-3.2-3B-Instruct-GGUF Llama-3.2-3B-Instruct-Q4_K_M.gguf
 ```
 

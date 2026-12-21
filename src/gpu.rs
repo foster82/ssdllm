@@ -163,6 +163,16 @@ impl GpuEngine {
         n_gpu_layers: usize,
         offload_output_head: bool,
     ) -> Result<Self, String> {
+        Self::new_range(model, 0, n_gpu_layers, offload_output_head)
+    }
+
+    /// Loads ONLY layers `layer_start..layer_end` into VRAM (powers Distributed Cluster Mode!).
+    pub fn new_range(
+        model: &LlamaModel,
+        layer_start: usize,
+        layer_end: usize,
+        offload_output_head: bool,
+    ) -> Result<Self, String> {
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
             backends: wgpu::Backends::PRIMARY, // Vulkan (Win/Linux), DX12 (Win), Metal (macOS)
             ..Default::default()
@@ -190,7 +200,16 @@ impl GpuEngine {
         ))
         .map_err(|e| format!("Failed to create GPU device: {e}"))?;
 
-        Self::init_with_device(model, n_gpu_layers, offload_output_head, device, queue, adapter_name, backend_name)
+        Self::init_with_device(
+            model,
+            layer_start,
+            layer_end,
+            offload_output_head,
+            device,
+            queue,
+            adapter_name,
+            backend_name,
+        )
     }
 
     /// Creates a second `GpuEngine` (e.g. a tiny Speculative Decoding Draft model)
@@ -203,6 +222,7 @@ impl GpuEngine {
     ) -> Result<Self, String> {
         Self::init_with_device(
             model,
+            0,
             n_gpu_layers,
             offload_output_head,
             self.device.clone(),
@@ -212,9 +232,11 @@ impl GpuEngine {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn init_with_device(
         model: &LlamaModel,
-        n_gpu_layers: usize,
+        layer_start: usize,
+        layer_end: usize,
         offload_output_head: bool,
         device: wgpu::Device,
         queue: wgpu::Queue,
@@ -222,7 +244,9 @@ impl GpuEngine {
         backend_name: String,
     ) -> Result<Self, String> {
         let cfg = &model.config;
-        let n_gpu_layers = n_gpu_layers.min(cfg.n_layers);
+        let layer_start = layer_start.min(cfg.n_layers);
+        let layer_end = layer_end.min(cfg.n_layers).max(layer_start);
+        let n_gpu_layers = layer_end - layer_start;
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("ssdllm-shaders"),
@@ -312,7 +336,7 @@ impl GpuEngine {
 
         let stage_x = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("stage_x"),
-            size: (dim * 4) as u64,
+            size: (dim * MAX_PREFILL_BATCH * 4) as u64,
             usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -435,7 +459,7 @@ impl GpuEngine {
         let kv_cache_u32s = (max_kv_seq * kv_dim) / 2;
 
         let mut layers = Vec::with_capacity(n_gpu_layers);
-        for l in 0..n_gpu_layers {
+        for l in layer_start..layer_end {
             let norms = &model.layer_norms[l];
             let (wq_b, wq_t, wk_b, wk_t, wv_b, wv_t, wo_b, wo_t, wg_b, wg_t, wu_b, wu_t, wd_b, wd_t) =
                 model.mmap_layer_raw(l);
@@ -1249,6 +1273,143 @@ impl GpuEngine {
         readback_staging(&self.device, &self.stage_x, |bytes| {
             out_hidden.copy_from_slice(&bytes_as_f32(bytes)[..self.dim]);
         });
+    }
+
+    /// Runs ONLY this engine's loaded layer slice (`layer_start..layer_end`) for 1 token
+    /// and returns the updated hidden state `x_out` (powers Distributed Cluster workers!).
+    pub fn run_slice(&self, x_in: &[f32], pos: usize, x_out: &mut [f32]) {
+        self.queue.write_buffer(&self.buf_x, 0, f32_as_bytes(x_in));
+        self.queue
+            .write_buffer(&self.u_pos, 0, u32_as_bytes(&[pos as u32, 0, 0, 0]));
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = enc.begin_compute_pass(&Default::default());
+            self.encode_all_layers(&mut pass);
+        }
+        enc.copy_buffer_to_buffer(&self.buf_x, 0, &self.stage_x, 0, (self.dim * 4) as u64);
+        self.queue.submit(Some(enc.finish()));
+        readback_staging(&self.device, &self.stage_x, |bytes| {
+            x_out.copy_from_slice(&bytes_as_f32(bytes)[..self.dim]);
+        });
+    }
+
+    /// Batched prefill for `layer_start..layer_end` that returns the updated hidden states
+    /// (`batch_size * dim` floats) to forward to the next cluster node!
+    pub fn prefill_batch_hidden(
+        &self,
+        xs: &[f32],
+        start_pos: usize,
+        batch_size: usize,
+        xs_out: &mut [f32],
+    ) {
+        debug_assert!(batch_size >= 1 && batch_size <= MAX_PREFILL_BATCH);
+        debug_assert_eq!(xs.len(), batch_size * self.dim);
+        debug_assert_eq!(xs_out.len(), batch_size * self.dim);
+
+        self.queue.write_buffer(&self.buf_x, 0, f32_as_bytes(xs));
+        self.queue.write_buffer(
+            &self.u_pos,
+            0,
+            u32_as_bytes(&[start_pos as u32, batch_size as u32, 0, 0]),
+        );
+
+        let bs = batch_size as u32;
+        let rope_groups = (((self.dim / 2) + 255) / 256) as u32;
+        let dim_groups = ((self.dim + 255) / 256) as u32;
+        let kv_groups = ((self.kv_dim + 255) / 256) as u32;
+        let hid_groups = ((self.hidden_dim + 255) / 256) as u32;
+
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = enc.begin_compute_pass(&Default::default());
+            for layer in &self.layers {
+                pass.set_pipeline(&self.pipe_rmsnorm_batch);
+                pass.set_bind_group(0, &layer.bg_attn_norm_batch, &[]);
+                pass.dispatch_workgroups(bs, 1, 1);
+
+                self.dispatch_quant_batch(&mut pass, &layer.wq, self.dim);
+                self.dispatch_quant_batch(&mut pass, &layer.wk, self.kv_dim);
+                self.dispatch_quant_batch(&mut pass, &layer.wv, self.kv_dim);
+
+                if let Some(ref bg) = layer.bg_add_bq_batch {
+                    pass.set_pipeline(&self.pipe_vec_bias_batch);
+                    pass.set_bind_group(0, bg, &[]);
+                    pass.dispatch_workgroups(dim_groups, bs, 1);
+                }
+                if let Some(ref bg) = layer.bg_add_bk_batch {
+                    pass.set_pipeline(&self.pipe_vec_bias_batch);
+                    pass.set_bind_group(0, bg, &[]);
+                    pass.dispatch_workgroups(kv_groups, bs, 1);
+                }
+                if let Some(ref bg) = layer.bg_add_bv_batch {
+                    pass.set_pipeline(&self.pipe_vec_bias_batch);
+                    pass.set_bind_group(0, bg, &[]);
+                    pass.dispatch_workgroups(kv_groups, bs, 1);
+                }
+
+                pass.set_pipeline(&self.pipe_rope_kv_batch);
+                pass.set_bind_group(0, &layer.bg_rope_kv_batch, &[]);
+                pass.dispatch_workgroups(rope_groups, bs, 1);
+
+                pass.set_pipeline(&self.pipe_gqa_attn_batch);
+                pass.set_bind_group(0, &layer.bg_gqa_attn_batch, &[]);
+                pass.dispatch_workgroups(self.n_heads as u32, bs, 1);
+
+                self.dispatch_quant_batch(&mut pass, &layer.wo, self.dim);
+
+                pass.set_pipeline(&self.pipe_vec_add_batch);
+                pass.set_bind_group(0, &self.bg_add_xb2_batch, &[]);
+                pass.dispatch_workgroups(dim_groups, bs, 1);
+
+                pass.set_pipeline(&self.pipe_rmsnorm_batch);
+                pass.set_bind_group(0, &layer.bg_ffn_norm_batch, &[]);
+                pass.dispatch_workgroups(bs, 1, 1);
+
+                self.dispatch_quant_batch(&mut pass, &layer.w_gate, self.hidden_dim);
+                self.dispatch_quant_batch(&mut pass, &layer.w_up, self.hidden_dim);
+
+                pass.set_pipeline(&self.pipe_swiglu_batch);
+                pass.set_bind_group(0, &self.bg_swiglu_batch, &[]);
+                pass.dispatch_workgroups(hid_groups, bs, 1);
+
+                self.dispatch_quant_batch(&mut pass, &layer.w_down, self.dim);
+
+                pass.set_pipeline(&self.pipe_vec_add_batch);
+                pass.set_bind_group(0, &self.bg_add_xb_batch, &[]);
+                pass.dispatch_workgroups(dim_groups, bs, 1);
+            }
+        }
+        let copy_bytes = (batch_size * self.dim * 4) as u64;
+        enc.copy_buffer_to_buffer(&self.buf_x, 0, &self.stage_x, 0, copy_bytes);
+        self.queue.submit(Some(enc.finish()));
+        readback_staging(&self.device, &self.stage_x, |bytes| {
+            xs_out.copy_from_slice(&bytes_as_f32(bytes)[..batch_size * self.dim]);
+        });
+    }
+
+    /// Runs ONLY the final output RMSNorm + Output Classifier Head on GPU (takes `x_in`
+    /// returned from the last cluster worker and produces `logits_out` in ~1.9 ms!).
+    pub fn run_output_head(&self, x_in: &[f32], logits_out: &mut [f32]) -> bool {
+        if !self.has_output_head {
+            return false;
+        }
+        self.queue.write_buffer(&self.buf_x, 0, f32_as_bytes(x_in));
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = enc.begin_compute_pass(&Default::default());
+            pass.set_pipeline(&self.pipe_rmsnorm);
+            pass.set_bind_group(0, self.bg_out_norm.as_ref().unwrap(), &[]);
+            pass.dispatch_workgroups(1, 1, 1);
+            self.dispatch_quant(&mut pass, self.out_proj.as_ref().unwrap(), self.vocab_size);
+        }
+        let bl = self.buf_logits.as_ref().unwrap();
+        let sl = self.stage_logits.as_ref().unwrap();
+        enc.copy_buffer_to_buffer(bl, 0, sl, 0, (self.vocab_size * 4) as u64);
+        self.queue.submit(Some(enc.finish()));
+        readback_staging(&self.device, sl, |bytes| {
+            logits_out.copy_from_slice(&bytes_as_f32(bytes)[..self.vocab_size]);
+        });
+        true
     }
 
     /// Fast Zero-Readback Prefill for prompt tokens `0..N-2` when ALL layers are
