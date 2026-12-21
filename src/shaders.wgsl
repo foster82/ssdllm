@@ -697,11 +697,12 @@ fn rmsnorm_per_head(
 // against up to 8 prompt tokens simultaneously (`u_pos._p0 = batch_size`).
 
 @group(0) @binding(4) var<uniform> batch_pos: PosUniform;
+var<workgroup> mv_batch_shared: array<f32, 512>;
 
 // -----------------------------------------------------------------------------
-// B1. Batched Q8_0 MatMul (up to 8 tokens per weight read)
+// B1. Batched Q8_0 MatMul (up to 8 tokens per weight read, 6-barrier parallel reduction!)
 // -----------------------------------------------------------------------------
-@compute @workgroup_size(128)
+@compute @workgroup_size(64)
 fn q8_0_matmul_batch(
     @builtin(workgroup_id) wid: vec3<u32>,
     @builtin(local_invocation_id) lid_v: vec3<u32>,
@@ -718,8 +719,9 @@ fn q8_0_matmul_batch(
     let row_scale_base = row * n_blocks;
     let row_quant_base = mv_params.out_dim * n_blocks + row * n_words;
 
-    var acc = array<f32, 8>(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
-    for (var w = lid; w < n_words; w += 128u) {
+    var a0: f32 = 0.0; var a1: f32 = 0.0; var a2: f32 = 0.0; var a3: f32 = 0.0;
+    var a4: f32 = 0.0; var a5: f32 = 0.0; var a6: f32 = 0.0; var a7: f32 = 0.0;
+    for (var w = lid; w < n_words; w += 64u) {
         let packed = bitcast<i32>(mv_w[row_quant_base + w]);
         let scale = bitcast<f32>(mv_w[row_scale_base + (w >> 3u)]);
         let qv = vec4<f32>(
@@ -728,37 +730,44 @@ fn q8_0_matmul_batch(
             f32(extractBits(packed, 16u, 8u)),
             f32(extractBits(packed, 24u, 8u)),
         ) * scale;
-        for (var t = 0u; t < bs; t += 1u) {
-            acc[t] += dot(qv, mv_x[t * n_words + w]);
-        }
+        a0 += dot(qv, mv_x[w]);
+        if (bs > 1u) { a1 += dot(qv, mv_x[n_words + w]); }
+        if (bs > 2u) { a2 += dot(qv, mv_x[2u * n_words + w]); }
+        if (bs > 3u) { a3 += dot(qv, mv_x[3u * n_words + w]); }
+        if (bs > 4u) { a4 += dot(qv, mv_x[4u * n_words + w]); }
+        if (bs > 5u) { a5 += dot(qv, mv_x[5u * n_words + w]); }
+        if (bs > 6u) { a6 += dot(qv, mv_x[6u * n_words + w]); }
+        if (bs > 7u) { a7 += dot(qv, mv_x[7u * n_words + w]); }
     }
 
-    for (var t = 0u; t < bs; t += 1u) {
-        mv_shared[lid] = acc[t];
-        workgroupBarrier();
-        if (lid < 64u) { mv_shared[lid] += mv_shared[lid + 64u]; }
-        workgroupBarrier();
-        if (lid < 32u) { mv_shared[lid] += mv_shared[lid + 32u]; }
-        workgroupBarrier();
-        if (lid < 16u) { mv_shared[lid] += mv_shared[lid + 16u]; }
-        workgroupBarrier();
-        if (lid < 8u)  { mv_shared[lid] += mv_shared[lid + 8u]; }
-        workgroupBarrier();
-        if (lid < 4u)  { mv_shared[lid] += mv_shared[lid + 4u]; }
-        workgroupBarrier();
-        if (lid < 2u)  { mv_shared[lid] += mv_shared[lid + 2u]; }
-        workgroupBarrier();
-        if (lid == 0u) {
-            mv_out[t * mv_params.out_dim + row] = mv_shared[0] + mv_shared[1];
-        }
-        workgroupBarrier();
+    mv_batch_shared[lid] = a0;
+    if (bs > 1u) { mv_batch_shared[64u + lid] = a1; }
+    if (bs > 2u) { mv_batch_shared[128u + lid] = a2; }
+    if (bs > 3u) { mv_batch_shared[192u + lid] = a3; }
+    if (bs > 4u) { mv_batch_shared[256u + lid] = a4; }
+    if (bs > 5u) { mv_batch_shared[320u + lid] = a5; }
+    if (bs > 6u) { mv_batch_shared[384u + lid] = a6; }
+    if (bs > 7u) { mv_batch_shared[448u + lid] = a7; }
+    workgroupBarrier();
+    if (lid < 32u) { for (var t = 0u; t < bs; t += 1u) { mv_batch_shared[t * 64u + lid] += mv_batch_shared[t * 64u + lid + 32u]; } }
+    workgroupBarrier();
+    if (lid < 16u) { for (var t = 0u; t < bs; t += 1u) { mv_batch_shared[t * 64u + lid] += mv_batch_shared[t * 64u + lid + 16u]; } }
+    workgroupBarrier();
+    if (lid < 8u)  { for (var t = 0u; t < bs; t += 1u) { mv_batch_shared[t * 64u + lid] += mv_batch_shared[t * 64u + lid + 8u]; } }
+    workgroupBarrier();
+    if (lid < 4u)  { for (var t = 0u; t < bs; t += 1u) { mv_batch_shared[t * 64u + lid] += mv_batch_shared[t * 64u + lid + 4u]; } }
+    workgroupBarrier();
+    if (lid < 2u)  { for (var t = 0u; t < bs; t += 1u) { mv_batch_shared[t * 64u + lid] += mv_batch_shared[t * 64u + lid + 2u]; } }
+    workgroupBarrier();
+    if (lid < bs) {
+        mv_out[lid * mv_params.out_dim + row] = mv_batch_shared[lid * 64u] + mv_batch_shared[lid * 64u + 1u];
     }
 }
 
 // -----------------------------------------------------------------------------
-// B2. Batched Q4_0 MatMul (up to 8 tokens per weight read)
+// B2. Batched Q4_0 MatMul (up to 8 tokens per weight read, 6-barrier parallel reduction!)
 // -----------------------------------------------------------------------------
-@compute @workgroup_size(128)
+@compute @workgroup_size(64)
 fn q4_0_matmul_batch(
     @builtin(workgroup_id) wid: vec3<u32>,
     @builtin(local_invocation_id) lid_v: vec3<u32>,
@@ -777,8 +786,9 @@ fn q4_0_matmul_batch(
     let row_scale_base = row * row_scale_words;
     let row_quant_base = mv_params.out_dim * row_scale_words + row * n_words;
 
-    var acc = array<f32, 8>(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
-    for (var w = lid; w < n_words; w += 128u) {
+    var a0: f32 = 0.0; var a1: f32 = 0.0; var a2: f32 = 0.0; var a3: f32 = 0.0;
+    var a4: f32 = 0.0; var a5: f32 = 0.0; var a6: f32 = 0.0; var a7: f32 = 0.0;
+    for (var w = lid; w < n_words; w += 64u) {
         let b = w >> 2u;
         let sub = w & 3u;
         let packed = mv_w[row_quant_base + w];
@@ -800,38 +810,44 @@ fn q4_0_matmul_batch(
 
         let x_lo_off = b * 8u + sub;
         let x_hi_off = x_lo_off + 4u;
-        for (var t = 0u; t < bs; t += 1u) {
-            let tb = t * x_stride;
-            acc[t] += dot(lo, mv_x[tb + x_lo_off]) + dot(hi, mv_x[tb + x_hi_off]);
-        }
+        a0 += dot(lo, mv_x[x_lo_off]) + dot(hi, mv_x[x_hi_off]);
+        if (bs > 1u) { a1 += dot(lo, mv_x[x_stride + x_lo_off]) + dot(hi, mv_x[x_stride + x_hi_off]); }
+        if (bs > 2u) { a2 += dot(lo, mv_x[2u * x_stride + x_lo_off]) + dot(hi, mv_x[2u * x_stride + x_hi_off]); }
+        if (bs > 3u) { a3 += dot(lo, mv_x[3u * x_stride + x_lo_off]) + dot(hi, mv_x[3u * x_stride + x_hi_off]); }
+        if (bs > 4u) { a4 += dot(lo, mv_x[4u * x_stride + x_lo_off]) + dot(hi, mv_x[4u * x_stride + x_hi_off]); }
+        if (bs > 5u) { a5 += dot(lo, mv_x[5u * x_stride + x_lo_off]) + dot(hi, mv_x[5u * x_stride + x_hi_off]); }
+        if (bs > 6u) { a6 += dot(lo, mv_x[6u * x_stride + x_lo_off]) + dot(hi, mv_x[6u * x_stride + x_hi_off]); }
+        if (bs > 7u) { a7 += dot(lo, mv_x[7u * x_stride + x_lo_off]) + dot(hi, mv_x[7u * x_stride + x_hi_off]); }
     }
 
-    for (var t = 0u; t < bs; t += 1u) {
-        mv_shared[lid] = acc[t];
-        workgroupBarrier();
-        if (lid < 64u) { mv_shared[lid] += mv_shared[lid + 64u]; }
-        workgroupBarrier();
-        if (lid < 32u) { mv_shared[lid] += mv_shared[lid + 32u]; }
-        workgroupBarrier();
-        if (lid < 16u) { mv_shared[lid] += mv_shared[lid + 16u]; }
-        workgroupBarrier();
-        if (lid < 8u)  { mv_shared[lid] += mv_shared[lid + 8u]; }
-        workgroupBarrier();
-        if (lid < 4u)  { mv_shared[lid] += mv_shared[lid + 4u]; }
-        workgroupBarrier();
-        if (lid < 2u)  { mv_shared[lid] += mv_shared[lid + 2u]; }
-        workgroupBarrier();
-        if (lid == 0u) {
-            mv_out[t * mv_params.out_dim + row] = mv_shared[0] + mv_shared[1];
-        }
-        workgroupBarrier();
+    mv_batch_shared[lid] = a0;
+    if (bs > 1u) { mv_batch_shared[64u + lid] = a1; }
+    if (bs > 2u) { mv_batch_shared[128u + lid] = a2; }
+    if (bs > 3u) { mv_batch_shared[192u + lid] = a3; }
+    if (bs > 4u) { mv_batch_shared[256u + lid] = a4; }
+    if (bs > 5u) { mv_batch_shared[320u + lid] = a5; }
+    if (bs > 6u) { mv_batch_shared[384u + lid] = a6; }
+    if (bs > 7u) { mv_batch_shared[448u + lid] = a7; }
+    workgroupBarrier();
+    if (lid < 32u) { for (var t = 0u; t < bs; t += 1u) { mv_batch_shared[t * 64u + lid] += mv_batch_shared[t * 64u + lid + 32u]; } }
+    workgroupBarrier();
+    if (lid < 16u) { for (var t = 0u; t < bs; t += 1u) { mv_batch_shared[t * 64u + lid] += mv_batch_shared[t * 64u + lid + 16u]; } }
+    workgroupBarrier();
+    if (lid < 8u)  { for (var t = 0u; t < bs; t += 1u) { mv_batch_shared[t * 64u + lid] += mv_batch_shared[t * 64u + lid + 8u]; } }
+    workgroupBarrier();
+    if (lid < 4u)  { for (var t = 0u; t < bs; t += 1u) { mv_batch_shared[t * 64u + lid] += mv_batch_shared[t * 64u + lid + 4u]; } }
+    workgroupBarrier();
+    if (lid < 2u)  { for (var t = 0u; t < bs; t += 1u) { mv_batch_shared[t * 64u + lid] += mv_batch_shared[t * 64u + lid + 2u]; } }
+    workgroupBarrier();
+    if (lid < bs) {
+        mv_out[lid * mv_params.out_dim + row] = mv_batch_shared[lid * 64u] + mv_batch_shared[lid * 64u + 1u];
     }
 }
 
 // -----------------------------------------------------------------------------
-// B3. Batched Q4_1 / Q4_K MatMul (up to 8 tokens per weight read)
+// B3. Batched Q4_1 / Q4_K MatMul (up to 8 tokens per weight read, 6-barrier parallel reduction!)
 // -----------------------------------------------------------------------------
-@compute @workgroup_size(128)
+@compute @workgroup_size(64)
 fn q4_1_matmul_batch(
     @builtin(workgroup_id) wid: vec3<u32>,
     @builtin(local_invocation_id) lid_v: vec3<u32>,
@@ -849,9 +865,10 @@ fn q4_1_matmul_batch(
     let row_scale_base = row * n_blocks;
     let row_quant_base = mv_params.out_dim * n_blocks + row * n_words;
 
-    var acc = array<f32, 8>(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+    var a0: f32 = 0.0; var a1: f32 = 0.0; var a2: f32 = 0.0; var a3: f32 = 0.0;
+    var a4: f32 = 0.0; var a5: f32 = 0.0; var a6: f32 = 0.0; var a7: f32 = 0.0;
     let ones = vec4<f32>(1.0, 1.0, 1.0, 1.0);
-    for (var w = lid; w < n_words; w += 128u) {
+    for (var w = lid; w < n_words; w += 64u) {
         let b = w >> 2u;
         let sub = w & 3u;
         let packed = mv_w[row_quant_base + w];
@@ -874,38 +891,44 @@ fn q4_1_matmul_batch(
 
         let x_lo_off = b * 8u + sub;
         let x_hi_off = x_lo_off + 4u;
-        for (var t = 0u; t < bs; t += 1u) {
-            let tb = t * x_stride;
-            acc[t] += dot(lo, mv_x[tb + x_lo_off]) + dot(hi, mv_x[tb + x_hi_off]);
-        }
+        a0 += dot(lo, mv_x[x_lo_off]) + dot(hi, mv_x[x_hi_off]);
+        if (bs > 1u) { a1 += dot(lo, mv_x[x_stride + x_lo_off]) + dot(hi, mv_x[x_stride + x_hi_off]); }
+        if (bs > 2u) { a2 += dot(lo, mv_x[2u * x_stride + x_lo_off]) + dot(hi, mv_x[2u * x_stride + x_hi_off]); }
+        if (bs > 3u) { a3 += dot(lo, mv_x[3u * x_stride + x_lo_off]) + dot(hi, mv_x[3u * x_stride + x_hi_off]); }
+        if (bs > 4u) { a4 += dot(lo, mv_x[4u * x_stride + x_lo_off]) + dot(hi, mv_x[4u * x_stride + x_hi_off]); }
+        if (bs > 5u) { a5 += dot(lo, mv_x[5u * x_stride + x_lo_off]) + dot(hi, mv_x[5u * x_stride + x_hi_off]); }
+        if (bs > 6u) { a6 += dot(lo, mv_x[6u * x_stride + x_lo_off]) + dot(hi, mv_x[6u * x_stride + x_hi_off]); }
+        if (bs > 7u) { a7 += dot(lo, mv_x[7u * x_stride + x_lo_off]) + dot(hi, mv_x[7u * x_stride + x_hi_off]); }
     }
 
-    for (var t = 0u; t < bs; t += 1u) {
-        mv_shared[lid] = acc[t];
-        workgroupBarrier();
-        if (lid < 64u) { mv_shared[lid] += mv_shared[lid + 64u]; }
-        workgroupBarrier();
-        if (lid < 32u) { mv_shared[lid] += mv_shared[lid + 32u]; }
-        workgroupBarrier();
-        if (lid < 16u) { mv_shared[lid] += mv_shared[lid + 16u]; }
-        workgroupBarrier();
-        if (lid < 8u)  { mv_shared[lid] += mv_shared[lid + 8u]; }
-        workgroupBarrier();
-        if (lid < 4u)  { mv_shared[lid] += mv_shared[lid + 4u]; }
-        workgroupBarrier();
-        if (lid < 2u)  { mv_shared[lid] += mv_shared[lid + 2u]; }
-        workgroupBarrier();
-        if (lid == 0u) {
-            mv_out[t * mv_params.out_dim + row] = mv_shared[0] + mv_shared[1];
-        }
-        workgroupBarrier();
+    mv_batch_shared[lid] = a0;
+    if (bs > 1u) { mv_batch_shared[64u + lid] = a1; }
+    if (bs > 2u) { mv_batch_shared[128u + lid] = a2; }
+    if (bs > 3u) { mv_batch_shared[192u + lid] = a3; }
+    if (bs > 4u) { mv_batch_shared[256u + lid] = a4; }
+    if (bs > 5u) { mv_batch_shared[320u + lid] = a5; }
+    if (bs > 6u) { mv_batch_shared[384u + lid] = a6; }
+    if (bs > 7u) { mv_batch_shared[448u + lid] = a7; }
+    workgroupBarrier();
+    if (lid < 32u) { for (var t = 0u; t < bs; t += 1u) { mv_batch_shared[t * 64u + lid] += mv_batch_shared[t * 64u + lid + 32u]; } }
+    workgroupBarrier();
+    if (lid < 16u) { for (var t = 0u; t < bs; t += 1u) { mv_batch_shared[t * 64u + lid] += mv_batch_shared[t * 64u + lid + 16u]; } }
+    workgroupBarrier();
+    if (lid < 8u)  { for (var t = 0u; t < bs; t += 1u) { mv_batch_shared[t * 64u + lid] += mv_batch_shared[t * 64u + lid + 8u]; } }
+    workgroupBarrier();
+    if (lid < 4u)  { for (var t = 0u; t < bs; t += 1u) { mv_batch_shared[t * 64u + lid] += mv_batch_shared[t * 64u + lid + 4u]; } }
+    workgroupBarrier();
+    if (lid < 2u)  { for (var t = 0u; t < bs; t += 1u) { mv_batch_shared[t * 64u + lid] += mv_batch_shared[t * 64u + lid + 2u]; } }
+    workgroupBarrier();
+    if (lid < bs) {
+        mv_out[lid * mv_params.out_dim + row] = mv_batch_shared[lid * 64u] + mv_batch_shared[lid * 64u + 1u];
     }
 }
 
 // -----------------------------------------------------------------------------
-// B4. Batched Q6_K MatMul (up to 8 tokens per weight read)
+// B4. Batched Q6_K MatMul (up to 8 tokens per weight read, 6-barrier parallel reduction!)
 // -----------------------------------------------------------------------------
-@compute @workgroup_size(128)
+@compute @workgroup_size(64)
 fn q6_k_matmul_batch(
     @builtin(workgroup_id) wid: vec3<u32>,
     @builtin(local_invocation_id) lid_v: vec3<u32>,
@@ -923,8 +946,9 @@ fn q6_k_matmul_batch(
     let row_scale_base = row * row_scale_words;
     let row_quant_base = mv_params.out_dim * row_scale_words + row * n_words;
 
-    var acc = array<f32, 8>(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
-    for (var w = lid; w < n_words; w += 128u) {
+    var a0: f32 = 0.0; var a1: f32 = 0.0; var a2: f32 = 0.0; var a3: f32 = 0.0;
+    var a4: f32 = 0.0; var a5: f32 = 0.0; var a6: f32 = 0.0; var a7: f32 = 0.0;
+    for (var w = lid; w < n_words; w += 64u) {
         let sub = w >> 2u;
         let packed = bitcast<i32>(mv_w[row_quant_base + w]);
         let s_pair = unpack2x16float(mv_w[row_scale_base + (sub >> 1u)]);
@@ -935,30 +959,37 @@ fn q6_k_matmul_batch(
             f32(extractBits(packed, 16u, 8u)),
             f32(extractBits(packed, 24u, 8u)),
         ) * scale;
-        for (var t = 0u; t < bs; t += 1u) {
-            acc[t] += dot(qv, mv_x[t * n_words + w]);
-        }
+        a0 += dot(qv, mv_x[w]);
+        if (bs > 1u) { a1 += dot(qv, mv_x[n_words + w]); }
+        if (bs > 2u) { a2 += dot(qv, mv_x[2u * n_words + w]); }
+        if (bs > 3u) { a3 += dot(qv, mv_x[3u * n_words + w]); }
+        if (bs > 4u) { a4 += dot(qv, mv_x[4u * n_words + w]); }
+        if (bs > 5u) { a5 += dot(qv, mv_x[5u * n_words + w]); }
+        if (bs > 6u) { a6 += dot(qv, mv_x[6u * n_words + w]); }
+        if (bs > 7u) { a7 += dot(qv, mv_x[7u * n_words + w]); }
     }
 
-    for (var t = 0u; t < bs; t += 1u) {
-        mv_shared[lid] = acc[t];
-        workgroupBarrier();
-        if (lid < 64u) { mv_shared[lid] += mv_shared[lid + 64u]; }
-        workgroupBarrier();
-        if (lid < 32u) { mv_shared[lid] += mv_shared[lid + 32u]; }
-        workgroupBarrier();
-        if (lid < 16u) { mv_shared[lid] += mv_shared[lid + 16u]; }
-        workgroupBarrier();
-        if (lid < 8u)  { mv_shared[lid] += mv_shared[lid + 8u]; }
-        workgroupBarrier();
-        if (lid < 4u)  { mv_shared[lid] += mv_shared[lid + 4u]; }
-        workgroupBarrier();
-        if (lid < 2u)  { mv_shared[lid] += mv_shared[lid + 2u]; }
-        workgroupBarrier();
-        if (lid == 0u) {
-            mv_out[t * mv_params.out_dim + row] = mv_shared[0] + mv_shared[1];
-        }
-        workgroupBarrier();
+    mv_batch_shared[lid] = a0;
+    if (bs > 1u) { mv_batch_shared[64u + lid] = a1; }
+    if (bs > 2u) { mv_batch_shared[128u + lid] = a2; }
+    if (bs > 3u) { mv_batch_shared[192u + lid] = a3; }
+    if (bs > 4u) { mv_batch_shared[256u + lid] = a4; }
+    if (bs > 5u) { mv_batch_shared[320u + lid] = a5; }
+    if (bs > 6u) { mv_batch_shared[384u + lid] = a6; }
+    if (bs > 7u) { mv_batch_shared[448u + lid] = a7; }
+    workgroupBarrier();
+    if (lid < 32u) { for (var t = 0u; t < bs; t += 1u) { mv_batch_shared[t * 64u + lid] += mv_batch_shared[t * 64u + lid + 32u]; } }
+    workgroupBarrier();
+    if (lid < 16u) { for (var t = 0u; t < bs; t += 1u) { mv_batch_shared[t * 64u + lid] += mv_batch_shared[t * 64u + lid + 16u]; } }
+    workgroupBarrier();
+    if (lid < 8u)  { for (var t = 0u; t < bs; t += 1u) { mv_batch_shared[t * 64u + lid] += mv_batch_shared[t * 64u + lid + 8u]; } }
+    workgroupBarrier();
+    if (lid < 4u)  { for (var t = 0u; t < bs; t += 1u) { mv_batch_shared[t * 64u + lid] += mv_batch_shared[t * 64u + lid + 4u]; } }
+    workgroupBarrier();
+    if (lid < 2u)  { for (var t = 0u; t < bs; t += 1u) { mv_batch_shared[t * 64u + lid] += mv_batch_shared[t * 64u + lid + 2u]; } }
+    workgroupBarrier();
+    if (lid < bs) {
+        mv_out[lid * mv_params.out_dim + row] = mv_batch_shared[lid * 64u] + mv_batch_shared[lid * 64u + 1u];
     }
 }
 
@@ -1889,7 +1920,7 @@ fn q5_k_matvec(
     }
 }
 
-@compute @workgroup_size(128)
+@compute @workgroup_size(64)
 fn q5_k_matmul_batch(
     @builtin(workgroup_id) wid: vec3<u32>,
     @builtin(local_invocation_id) lid_v: vec3<u32>,
@@ -1908,9 +1939,10 @@ fn q5_k_matmul_batch(
     let row_qh_base = mv_params.out_dim * n_blocks + row * n_blocks;
     let row_quant_base = mv_params.out_dim * n_blocks * 2u + row * n_words;
 
-    var acc = array<f32, 8>(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+    var a0: f32 = 0.0; var a1: f32 = 0.0; var a2: f32 = 0.0; var a3: f32 = 0.0;
+    var a4: f32 = 0.0; var a5: f32 = 0.0; var a6: f32 = 0.0; var a7: f32 = 0.0;
     let ones = vec4<f32>(1.0, 1.0, 1.0, 1.0);
-    for (var w = lid; w < n_words; w += 128u) {
+    for (var w = lid; w < n_words; w += 64u) {
         let b = w >> 2u;
         let sub = w & 3u;
         let packed = mv_w[row_quant_base + w];
@@ -1933,31 +1965,37 @@ fn q5_k_matmul_batch(
 
         let x_lo_off = b * 8u + sub;
         let x_hi_off = x_lo_off + 4u;
-        for (var t = 0u; t < bs; t += 1u) {
-            let tb = t * x_stride;
-            acc[t] += dot(lo, mv_x[tb + x_lo_off]) + dot(hi, mv_x[tb + x_hi_off]);
-        }
+        a0 += dot(lo, mv_x[x_lo_off]) + dot(hi, mv_x[x_hi_off]);
+        if (bs > 1u) { a1 += dot(lo, mv_x[x_stride + x_lo_off]) + dot(hi, mv_x[x_stride + x_hi_off]); }
+        if (bs > 2u) { a2 += dot(lo, mv_x[2u * x_stride + x_lo_off]) + dot(hi, mv_x[2u * x_stride + x_hi_off]); }
+        if (bs > 3u) { a3 += dot(lo, mv_x[3u * x_stride + x_lo_off]) + dot(hi, mv_x[3u * x_stride + x_hi_off]); }
+        if (bs > 4u) { a4 += dot(lo, mv_x[4u * x_stride + x_lo_off]) + dot(hi, mv_x[4u * x_stride + x_hi_off]); }
+        if (bs > 5u) { a5 += dot(lo, mv_x[5u * x_stride + x_lo_off]) + dot(hi, mv_x[5u * x_stride + x_hi_off]); }
+        if (bs > 6u) { a6 += dot(lo, mv_x[6u * x_stride + x_lo_off]) + dot(hi, mv_x[6u * x_stride + x_hi_off]); }
+        if (bs > 7u) { a7 += dot(lo, mv_x[7u * x_stride + x_lo_off]) + dot(hi, mv_x[7u * x_stride + x_hi_off]); }
     }
 
-    for (var t = 0u; t < bs; t += 1u) {
-        mv_shared[lid] = acc[t];
-        workgroupBarrier();
-        if (lid < 64u) { mv_shared[lid] += mv_shared[lid + 64u]; }
-        workgroupBarrier();
-        if (lid < 32u) { mv_shared[lid] += mv_shared[lid + 32u]; }
-        workgroupBarrier();
-        if (lid < 16u) { mv_shared[lid] += mv_shared[lid + 16u]; }
-        workgroupBarrier();
-        if (lid < 8u)  { mv_shared[lid] += mv_shared[lid + 8u]; }
-        workgroupBarrier();
-        if (lid < 4u)  { mv_shared[lid] += mv_shared[lid + 4u]; }
-        workgroupBarrier();
-        if (lid < 2u)  { mv_shared[lid] += mv_shared[lid + 2u]; }
-        workgroupBarrier();
-        if (lid == 0u) {
-            mv_out[t * mv_params.out_dim + row] = mv_shared[0] + mv_shared[1];
-        }
-        workgroupBarrier();
+    mv_batch_shared[lid] = a0;
+    if (bs > 1u) { mv_batch_shared[64u + lid] = a1; }
+    if (bs > 2u) { mv_batch_shared[128u + lid] = a2; }
+    if (bs > 3u) { mv_batch_shared[192u + lid] = a3; }
+    if (bs > 4u) { mv_batch_shared[256u + lid] = a4; }
+    if (bs > 5u) { mv_batch_shared[320u + lid] = a5; }
+    if (bs > 6u) { mv_batch_shared[384u + lid] = a6; }
+    if (bs > 7u) { mv_batch_shared[448u + lid] = a7; }
+    workgroupBarrier();
+    if (lid < 32u) { for (var t = 0u; t < bs; t += 1u) { mv_batch_shared[t * 64u + lid] += mv_batch_shared[t * 64u + lid + 32u]; } }
+    workgroupBarrier();
+    if (lid < 16u) { for (var t = 0u; t < bs; t += 1u) { mv_batch_shared[t * 64u + lid] += mv_batch_shared[t * 64u + lid + 16u]; } }
+    workgroupBarrier();
+    if (lid < 8u)  { for (var t = 0u; t < bs; t += 1u) { mv_batch_shared[t * 64u + lid] += mv_batch_shared[t * 64u + lid + 8u]; } }
+    workgroupBarrier();
+    if (lid < 4u)  { for (var t = 0u; t < bs; t += 1u) { mv_batch_shared[t * 64u + lid] += mv_batch_shared[t * 64u + lid + 4u]; } }
+    workgroupBarrier();
+    if (lid < 2u)  { for (var t = 0u; t < bs; t += 1u) { mv_batch_shared[t * 64u + lid] += mv_batch_shared[t * 64u + lid + 2u]; } }
+    workgroupBarrier();
+    if (lid < bs) {
+        mv_out[lid * mv_params.out_dim + row] = mv_batch_shared[lid * 64u] + mv_batch_shared[lid * 64u + 1u];
     }
 }
 
@@ -2299,5 +2337,108 @@ fn dense_gate_up_swiglu_q4_k(
         let g = f_sg[0] + f_sg[1];
         let u = f_su[0] + f_su[1];
         dense_hb_out[row] = (g / (1.0 + exp(-g))) * u;
+    }
+}
+
+
+// =============================================================================
+// v1.2 — GPU-Side 2-Stage Argmax (20-Byte Readback Instead of 3.04 MB Logits!)
+// =============================================================================
+struct ArgmaxParams {
+    vocab_size: u32,
+    num_groups: u32,
+    _p0: u32,
+    _p1: u32,
+}
+
+@group(0) @binding(0) var<uniform> am_params: ArgmaxParams;
+@group(0) @binding(1) var<storage, read> am_logits: array<f32>;
+@group(0) @binding(2) var<storage, read_write> am_part_val: array<f32>;
+@group(0) @binding(3) var<storage, read_write> am_part_idx: array<u32>;
+@group(0) @binding(4) var<storage, read_write> am_out_idx: array<u32>;
+
+var<workgroup> am_sval: array<f32, 256>;
+var<workgroup> am_sidx: array<u32, 256>;
+
+@compute @workgroup_size(256)
+fn argmax_stage1(
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(local_invocation_id) lid_v: vec3<u32>,
+) {
+    let g = wid.x;
+    let tok = wid.y;
+    let lid = lid_v.x;
+    let vocab = am_params.vocab_size;
+    let stride = am_params.num_groups * 256u;
+    let base = tok * vocab;
+
+    var best_v: f32 = -3.402823e+38;
+    var best_i: u32 = 0u;
+    for (var i = g * 256u + lid; i < vocab; i += stride) {
+        let v = am_logits[base + i];
+        if (v > best_v || (v == best_v && i < best_i)) {
+            best_v = v;
+            best_i = i;
+        }
+    }
+    am_sval[lid] = best_v;
+    am_sidx[lid] = best_i;
+    workgroupBarrier();
+
+    for (var s = 128u; s > 0u; s = s >> 1u) {
+        if (lid < s) {
+            let rv = am_sval[lid + s];
+            let ri = am_sidx[lid + s];
+            let lv = am_sval[lid];
+            let li = am_sidx[lid];
+            if (rv > lv || (rv == lv && ri < li)) {
+                am_sval[lid] = rv;
+                am_sidx[lid] = ri;
+            }
+        }
+        workgroupBarrier();
+    }
+    if (lid == 0u) {
+        let out_off = tok * am_params.num_groups + g;
+        am_part_val[out_off] = am_sval[0];
+        am_part_idx[out_off] = am_sidx[0];
+    }
+}
+
+@compute @workgroup_size(64)
+fn argmax_stage2(
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(local_invocation_id) lid_v: vec3<u32>,
+) {
+    let tok = wid.y;
+    let lid = lid_v.x;
+    let ng = am_params.num_groups;
+    let base = tok * ng;
+
+    var best_v: f32 = -3.402823e+38;
+    var best_i: u32 = 0u;
+    if (lid < ng) {
+        best_v = am_part_val[base + lid];
+        best_i = am_part_idx[base + lid];
+    }
+    am_sval[lid] = best_v;
+    am_sidx[lid] = best_i;
+    workgroupBarrier();
+
+    for (var s = 32u; s > 0u; s = s >> 1u) {
+        if (lid < s) {
+            let rv = am_sval[lid + s];
+            let ri = am_sidx[lid + s];
+            let lv = am_sval[lid];
+            let li = am_sidx[lid];
+            if (rv > lv || (rv == lv && ri < li)) {
+                am_sval[lid] = rv;
+                am_sidx[lid] = ri;
+            }
+        }
+        workgroupBarrier();
+    }
+    if (lid == 0u) {
+        am_out_idx[tok] = am_sidx[0];
     }
 }

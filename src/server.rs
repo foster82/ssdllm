@@ -2,9 +2,11 @@
 //!
 //! Built purely on `std::net::TcpListener` — zero web framework crates!
 //! Supports:
-//! - `GET  /v1/models`
-//! - `POST /v1/chat/completions` (both standard JSON AND `"stream": true` SSE!)
-//! - `POST /v1/completions` (both standard JSON AND `"stream": true` SSE!)
+//! - `GET  /`                   (Built-in Pro Browser Chat UI!)
+//! - `GET  /v1/models`          (Active model + discovered local `.gguf` models)
+//! - `POST /v1/chat/completions`(Standard JSON, `"stream": true` SSE, & JSON mode!)
+//! - `POST /v1/completions`     (Standard JSON & `"stream": true` SSE)
+//! - `POST /v1/embeddings`      (OpenAI-compatible L2-normalized embeddings!)
 //!
 //! Compatible with `curl`, Open WebUI, Continue, Cursor, and OpenAI Python/JS SDKs.
 
@@ -25,49 +27,67 @@ pub struct ServeResult {
     pub cache_summary: String,
 }
 
+/// Backend interface implemented by `ssdllm serve` for generation & embeddings.
+pub trait ServeBackend {
+    fn generate(
+        &mut self,
+        prompt: &str,
+        max_tokens: usize,
+        temp: f32,
+        json_mode: bool,
+        on_token: &mut dyn FnMut(&str) -> bool,
+    ) -> ServeResult;
+    fn embed(&mut self, text: &str) -> (Vec<f32>, usize);
+}
+
 /// Starts a blocking HTTP/1.1 server on `127.0.0.1:<port>`.
 ///
 /// Serves both the built-in Browser Chat UI (`GET /`) and OpenAI-compatible APIs!
-pub fn run_http_server<F>(
+pub fn run_http_server<B: ServeBackend>(
     port: u16,
     model_name: &str,
+    available_models: &[String],
     chat_template: ChatTemplate,
     no_think: bool,
-    mut generate: F,
-) -> Result<(), String>
-where
-    F: FnMut(&str, usize, f32, &mut dyn FnMut(&str)) -> ServeResult,
-{
+    backend: &mut B,
+) -> Result<(), String> {
     let addr = format!("127.0.0.1:{port}");
     let listener =
         TcpListener::bind(&addr).map_err(|e| format!("Failed to bind {addr}: {e}"))?;
     println!("=== ssdllm Web UI + OpenAI API Server (Template: {chat_template:?} | Prefix KV Cache!) ===");
     println!("Web Chat UI: http://{addr}");
     println!("Endpoints:");
-    println!("  GET  http://{addr}/                     (Built-in Browser Chat UI!)");
+    println!("  GET  http://{addr}/                     (Built-in Pro Browser Chat UI!)");
     println!("  GET  http://{addr}/v1/models");
-    println!("  POST http://{addr}/v1/chat/completions  (supports \"stream\": true SSE!)");
+    println!("  POST http://{addr}/v1/chat/completions  (SSE streaming + JSON mode!)");
     println!("  POST http://{addr}/v1/completions");
+    println!("  POST http://{addr}/v1/embeddings        (L2-normalized hidden-state embeddings!)");
     println!("Press Ctrl+C to stop.");
 
     for stream in listener.incoming() {
         match stream {
-            Ok(s) => handle_connection(s, model_name, chat_template, no_think, &mut generate),
+            Ok(s) => handle_connection(
+                s,
+                model_name,
+                available_models,
+                chat_template,
+                no_think,
+                backend,
+            ),
             Err(e) => eprintln!("Connection error: {e}"),
         }
     }
     Ok(())
 }
 
-fn handle_connection<F>(
+fn handle_connection<B: ServeBackend>(
     mut stream: TcpStream,
     model_name: &str,
+    available_models: &[String],
     chat_template: ChatTemplate,
     no_think: bool,
-    generate: &mut F,
-) where
-    F: FnMut(&str, usize, f32, &mut dyn FnMut(&str)) -> ServeResult,
-{
+    backend: &mut B,
+) {
     let mut reader = BufReader::new(match stream.try_clone() {
         Ok(c) => c,
         Err(_) => return,
@@ -124,16 +144,69 @@ fn handle_connection<F>(
             let _ = stream.flush();
         }
         ("GET", "/v1/models") | ("GET", "/models") => {
-            let resp = format!(
-                r#"{{"object":"list","data":[{{"id":"{}","object":"model","created":{},"owned_by":"ssdllm"}}]}}"#,
+            let mut items = vec![format!(
+                r#"{{"id":"{}","object":"model","created":{},"owned_by":"ssdllm","active":true}}"#,
                 json_escape(model_name),
                 now
+            )];
+            for m in available_models {
+                if m != model_name {
+                    items.push(format!(
+                        r#"{{"id":"{}","object":"model","created":{},"owned_by":"ssdllm","active":false}}"#,
+                        json_escape(m),
+                        now
+                    ));
+                }
+            }
+            let resp = format!(r#"{{"object":"list","data":[{}]}}"#, items.join(","));
+            send_response(&mut stream, "200 OK", &resp);
+        }
+        ("POST", "/v1/embeddings") => {
+            let inputs = extract_embedding_inputs(&body);
+            if inputs.is_empty() {
+                send_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    r#"{"error":{"message":"Missing 'input' string or array in /v1/embeddings request."}}"#,
+                );
+                return;
+            }
+            let t0 = std::time::Instant::now();
+            let mut data_items = Vec::with_capacity(inputs.len());
+            let mut total_toks = 0usize;
+            for (idx, text) in inputs.iter().enumerate() {
+                let (vec, ntoks) = backend.embed(text);
+                total_toks += ntoks;
+                let mut vec_str = String::with_capacity(vec.len() * 10);
+                for (i, &v) in vec.iter().enumerate() {
+                    if i > 0 {
+                        vec_str.push(',');
+                    }
+                    use std::fmt::Write as _;
+                    let _ = write!(vec_str, "{v:.6}");
+                }
+                data_items.push(format!(
+                    r#"{{"object":"embedding","index":{idx},"embedding":[{vec_str}]}}"#
+                ));
+            }
+            println!(
+                "[POST /v1/embeddings] {} input(s), {} toks in {:.1} ms",
+                inputs.len(),
+                total_toks,
+                t0.elapsed().as_secs_f64() * 1000.0
+            );
+            let resp = format!(
+                r#"{{"object":"list","data":[{}],"model":"{}","usage":{{"prompt_tokens":{total_toks},"total_tokens":{total_toks}}}}}"#,
+                data_items.join(","),
+                json_escape(model_name)
             );
             send_response(&mut stream, "200 OK", &resp);
         }
         ("POST", "/v1/chat/completions") => {
             let req_no_think = extract_json_bool(&body, "no_think").unwrap_or(no_think);
-            let prompt = extract_chat_prompt(&body, chat_template, req_no_think);
+            let json_mode = extract_json_bool(&body, "json_mode").unwrap_or(false)
+                || body.contains("\"json_object\"");
+            let prompt = extract_chat_prompt(&body, chat_template, req_no_think, json_mode);
             let max_tokens = extract_json_usize(&body, "max_tokens").unwrap_or(256);
             let temp = extract_json_f32(&body, "temperature").unwrap_or(0.7);
             let is_stream = extract_json_bool(&body, "stream").unwrap_or(false);
@@ -141,15 +214,17 @@ fn handle_connection<F>(
             if is_stream {
                 send_sse_headers(&mut stream);
                 let esc_model = json_escape(model_name);
-                let mut cb = |piece: &str| {
+                let mut cb = |piece: &str| -> bool {
                     let chunk = format!(
                         "data: {{\"id\":\"chatcmpl-{now}\",\"object\":\"chat.completion.chunk\",\"created\":{now},\"model\":\"{esc_model}\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"{}\"}},\"finish_reason\":null}}]}}\n\n",
                         json_escape(piece)
                     );
-                    let _ = stream.write_all(chunk.as_bytes());
-                    let _ = stream.flush();
+                    if stream.write_all(chunk.as_bytes()).is_err() {
+                        return false;
+                    }
+                    stream.flush().is_ok()
                 };
-                let res = generate(&prompt, max_tokens, temp, &mut cb);
+                let res = backend.generate(&prompt, max_tokens, temp, json_mode, &mut cb);
                 let tps = res.gen_tokens as f64 / res.secs.max(1e-6);
 
                 let final_chunk = format!(
@@ -162,14 +237,20 @@ fn handle_connection<F>(
                 let _ = stream.flush();
 
                 println!(
-                    "[POST /v1/chat/completions SSE] {} prompt ({} cached!) + {} gen toks in {:.2}s ({:.1} tok/s)",
-                    res.prompt_tokens, res.prefix_cached, res.gen_tokens, res.secs, tps
+                    "[POST /v1/chat/completions SSE{}] {} prompt ({} cached!) + {} gen toks in {:.2}s ({:.1} tok/s)",
+                    if json_mode { " JSON" } else { "" },
+                    res.prompt_tokens,
+                    res.prefix_cached,
+                    res.gen_tokens,
+                    res.secs,
+                    tps
                 );
             } else {
-                let mut noop = |_: &str| {};
-                let res = generate(&prompt, max_tokens, temp, &mut noop);
+                let mut noop = |_: &str| true;
+                let res = backend.generate(&prompt, max_tokens, temp, json_mode, &mut noop);
                 println!(
-                    "[POST /v1/chat/completions] {} prompt ({} cached!) + {} gen toks in {:.2}s ({:.1} tok/s)",
+                    "[POST /v1/chat/completions{}] {} prompt ({} cached!) + {} gen toks in {:.2}s ({:.1} tok/s)",
+                    if json_mode { " JSON" } else { "" },
                     res.prompt_tokens,
                     res.prefix_cached,
                     res.gen_tokens,
@@ -194,9 +275,11 @@ fn handle_connection<F>(
             let prompt = extract_json_string(&body, "prompt").unwrap_or_default();
             let max_tokens = extract_json_usize(&body, "max_tokens").unwrap_or(128);
             let temp = extract_json_f32(&body, "temperature").unwrap_or(0.7);
+            let json_mode = extract_json_bool(&body, "json_mode").unwrap_or(false)
+                || body.contains("\"json_object\"");
 
-            let mut noop = |_: &str| {};
-            let res = generate(&prompt, max_tokens, temp, &mut noop);
+            let mut noop = |_: &str| true;
+            let res = backend.generate(&prompt, max_tokens, temp, json_mode, &mut noop);
             println!(
                 "[POST /v1/completions] {} prompt ({} cached!) + {} gen toks in {:.2}s ({:.1} tok/s)",
                 res.prompt_tokens,
@@ -222,10 +305,56 @@ fn handle_connection<F>(
             send_response(
                 &mut stream,
                 "404 Not Found",
-                r#"{"error":{"message":"Unknown endpoint. Use /v1/models, /v1/chat/completions, or /v1/completions."}}"#,
+                r#"{"error":{"message":"Unknown endpoint. Use /, /v1/models, /v1/chat/completions, /v1/completions, or /v1/embeddings."}}"#,
             );
         }
     }
+}
+
+fn extract_embedding_inputs(json: &str) -> Vec<String> {
+    if let Some(s) = extract_json_string(json, "input") {
+        return vec![s];
+    }
+    let Some(pos) = json.find("\"input\"") else {
+        return Vec::new();
+    };
+    let rest = &json[pos + 7..];
+    let Some(colon) = rest.find(':') else {
+        return Vec::new();
+    };
+    let after = rest[colon + 1..].trim_start();
+    if !after.starts_with('[') {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut chars = after[1..].chars();
+    while let Some(c) = chars.next() {
+        if c == ']' {
+            break;
+        }
+        if c == '"' {
+            let mut s = String::new();
+            while let Some(sc) = chars.next() {
+                if sc == '\\' {
+                    match chars.next() {
+                        Some('n') => s.push('\n'),
+                        Some('r') => s.push('\r'),
+                        Some('t') => s.push('\t'),
+                        Some('"') => s.push('"'),
+                        Some('\\') => s.push('\\'),
+                        Some(other) => s.push(other),
+                        None => break,
+                    }
+                } else if sc == '"' {
+                    out.push(s);
+                    break;
+                } else {
+                    s.push(sc);
+                }
+            }
+        }
+    }
+    out
 }
 
 fn send_sse_headers(stream: &mut TcpStream) {
@@ -300,7 +429,12 @@ fn extract_json_bool(json: &str, key: &str) -> Option<bool> {
     }
 }
 
-fn extract_chat_prompt(json: &str, template: ChatTemplate, no_think: bool) -> String {
+fn extract_chat_prompt(
+    json: &str,
+    template: ChatTemplate,
+    no_think: bool,
+    json_mode: bool,
+) -> String {
     let mut messages: Vec<(String, String)> = Vec::new();
     let mut slice = json;
     while let Some(c_idx) = slice.find("\"content\"") {
@@ -314,6 +448,17 @@ fn extract_chat_prompt(json: &str, template: ChatTemplate, no_think: bool) -> St
     }
     if messages.is_empty() {
         messages.push(("user".to_string(), "Hello!".to_string()));
+    }
+    if json_mode {
+        let json_instr = "Respond ONLY with a valid JSON object. Do not include markdown fences or any text outside the JSON object.";
+        if messages.first().map(|(r, _)| r == "system").unwrap_or(false) {
+            if !messages[0].1.to_lowercase().contains("json") {
+                messages[0].1.push_str("\n");
+                messages[0].1.push_str(json_instr);
+            }
+        } else {
+            messages.insert(0, ("system".to_string(), json_instr.to_string()));
+        }
     }
 
     let mut prompt = String::new();

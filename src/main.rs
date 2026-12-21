@@ -535,14 +535,66 @@ fn main() {
                 .unwrap_or("ssdllm")
                 .to_string();
 
-            let mut cached_tokens: Vec<u32> = Vec::new();
-            let res = server::run_http_server(
-                port,
-                &model_name,
-                tok.chat_template,
-                no_think,
-                |req_prompt, max_toks, req_temp, on_token| {
-                    let ptoks = tok.encode(req_prompt, tok.add_bos_default);
+            // Discover other local `.gguf` models in the same directory for `/v1/models`
+            let mut available_models = vec![model_name.clone()];
+            if let Some(parent) = std::path::Path::new(&model_path).parent() {
+                let dir = if parent.as_os_str().is_empty() {
+                    std::path::Path::new(".")
+                } else {
+                    parent
+                };
+                if let Ok(entries) = std::fs::read_dir(dir) {
+                    let mut others: Vec<String> = entries
+                        .flatten()
+                        .filter_map(|e| {
+                            let name = e.file_name().to_string_lossy().into_owned();
+                            if name.ends_with(".gguf") && name != model_name {
+                                Some(name)
+                            } else {
+                                None
+                            }
+                        })
+                        .collect();
+                    others.sort();
+                    available_models.extend(others);
+                }
+            }
+
+            // Precompute token IDs that start with '{' for fast JSON-mode opening guard
+            let json_open_tokens: Vec<u32> = (0..cfg.vocab_size as u32)
+                .filter(|&id| tok.decode_piece(id, None).trim_start().starts_with('{'))
+                .collect();
+
+            struct EngineBackend<'a, 'b, F> {
+                model: &'b LlamaModel<'a>,
+                cfg: &'b model::ModelConfig,
+                tok: &'b Tokenizer,
+                state: &'b mut RunState,
+                gpu: &'b Option<GpuEngine>,
+                gpu_moe: &'b mut Option<GpuMoeEngine>,
+                step_forward: &'b mut F,
+                cached_tokens: Vec<u32>,
+                effective_max_seq: usize,
+                repeat_penalty: f32,
+                top_p: f32,
+                min_p: f32,
+                rng_state: &'b mut u64,
+                json_open_tokens: &'b [u32],
+            }
+
+            impl<'a, 'b, F> server::ServeBackend for EngineBackend<'a, 'b, F>
+            where
+                F: FnMut(u32, usize, bool, &mut RunState, &mut StreamStats, &mut MoeStats, &mut Option<GpuMoeEngine>),
+            {
+                fn generate(
+                    &mut self,
+                    req_prompt: &str,
+                    max_toks: usize,
+                    req_temp: f32,
+                    json_mode: bool,
+                    on_token: &mut dyn FnMut(&str) -> bool,
+                ) -> server::ServeResult {
+                    let ptoks = self.tok.encode(req_prompt, self.tok.add_bos_default);
                     if ptoks.is_empty() {
                         return server::ServeResult {
                             reply: String::new(),
@@ -554,51 +606,51 @@ fn main() {
                         };
                     }
                     // Prefix KV Caching: reuse matching prefix tokens already in VRAM KV cache!
-                    let max_prefix = ptoks.len().saturating_sub(1).min(cached_tokens.len());
+                    let max_prefix = ptoks.len().saturating_sub(1).min(self.cached_tokens.len());
                     let mut prefix_len = 0usize;
-                    while prefix_len < max_prefix && cached_tokens[prefix_len] == ptoks[prefix_len] {
+                    while prefix_len < max_prefix && self.cached_tokens[prefix_len] == ptoks[prefix_len] {
                         prefix_len += 1;
                     }
-                    cached_tokens.truncate(prefix_len);
+                    self.cached_tokens.truncate(prefix_len);
 
                     let t_gen = Instant::now();
                     let mut dstats = StreamStats::default();
                     let mut mstats = MoeStats::default();
                     let mut out_text = String::new();
                     let mut generated = 0usize;
-                    let total = (ptoks.len() + max_toks).min(effective_max_seq);
+                    let total = (ptoks.len() + max_toks).min(self.effective_max_seq);
 
                     // Batched prefill for ONLY the uncached prompt suffix `prefix_len .. ptoks.len() - 1`!
                     let mut pos = prefix_len;
                     let n_last_prefill = ptoks.len().saturating_sub(1);
-                    if !cfg.is_moe()
+                    if !self.cfg.is_moe()
                         && n_last_prefill.saturating_sub(pos) >= 2
-                        && gpu.as_ref().map(|g| g.n_gpu_layers == cfg.n_layers).unwrap_or(false)
+                        && self.gpu.as_ref().map(|g| g.n_gpu_layers == self.cfg.n_layers).unwrap_or(false)
                     {
-                        let g = gpu.as_ref().unwrap();
-                        let mut batch_buf = Vec::with_capacity(MAX_PREFILL_BATCH * cfg.dim);
+                        let g = self.gpu.as_ref().unwrap();
+                        let mut batch_buf = Vec::with_capacity(MAX_PREFILL_BATCH * self.cfg.dim);
                         while pos < n_last_prefill {
                             let bs = (n_last_prefill - pos).min(MAX_PREFILL_BATCH);
                             batch_buf.clear();
                             for k in 0..bs {
-                                model.embed_token_only(ptoks[pos + k], &mut state);
-                                batch_buf.extend_from_slice(&state.x);
-                                cached_tokens.push(ptoks[pos + k]);
+                                self.model.embed_token_only(ptoks[pos + k], self.state);
+                                batch_buf.extend_from_slice(&self.state.x);
+                                self.cached_tokens.push(ptoks[pos + k]);
                             }
                             g.prefill_batch(&batch_buf, pos, bs);
                             pos += bs;
                         }
-                    } else if cfg.is_moe() && n_last_prefill.saturating_sub(pos) >= 2 {
-                        if let Some(ref mut gm) = gpu_moe {
+                    } else if self.cfg.is_moe() && n_last_prefill.saturating_sub(pos) >= 2 {
+                        if let Some(ref mut gm) = self.gpu_moe {
                             if !gm.is_static_full_vram {
-                                let mut batch_buf = Vec::with_capacity(gpu_moe::MAX_MOE_PREFILL * cfg.dim);
+                                let mut batch_buf = Vec::with_capacity(gpu_moe::MAX_MOE_PREFILL * self.cfg.dim);
                                 while pos < n_last_prefill {
                                     let bs = (n_last_prefill - pos).min(gpu_moe::MAX_MOE_PREFILL);
                                     batch_buf.clear();
                                     for k in 0..bs {
-                                        model.embed_token_only(ptoks[pos + k], &mut state);
-                                        batch_buf.extend_from_slice(&state.x);
-                                        cached_tokens.push(ptoks[pos + k]);
+                                        self.model.embed_token_only(ptoks[pos + k], self.state);
+                                        batch_buf.extend_from_slice(&self.state.x);
+                                        self.cached_tokens.push(ptoks[pos + k]);
                                     }
                                     gm.prefill_batch_dynamic(&batch_buf, pos, bs, &mut mstats);
                                     pos += bs;
@@ -611,29 +663,102 @@ fn main() {
                     let mut prev = if pos > 0 { Some(ptoks[pos - 1]) } else { None };
                     let mut recent: Vec<u32> = ptoks.clone();
 
+                    // JSON-mode state machine: guarantees opening '{' & stops immediately at closing '}'
+                    let mut json_started = false;
+                    let mut json_depth: i32 = 0;
+                    let mut json_in_str = false;
+                    let mut json_esc = false;
+
                     for cur_pos in pos..total {
                         let need_logits = cur_pos + 1 >= ptoks.len();
-                        step_forward(token, cur_pos, need_logits, &mut state, &mut dstats, &mut mstats, &mut gpu_moe);
-                        cached_tokens.push(token);
+                        (self.step_forward)(
+                            token,
+                            cur_pos,
+                            need_logits,
+                            self.state,
+                            &mut dstats,
+                            &mut mstats,
+                            self.gpu_moe,
+                        );
+                        self.cached_tokens.push(token);
                         let next_tok = if cur_pos + 1 < ptoks.len() {
                             ptoks[cur_pos + 1]
                         } else {
                             generated += 1;
-                            apply_repeat_penalty(&mut state.logits, &recent, repeat_penalty);
-                            if req_temp <= 0.0 {
-                                sample_argmax(&state.logits)
+                            apply_repeat_penalty(&mut self.state.logits, &recent, self.repeat_penalty);
+                            if json_mode && !json_started && !self.json_open_tokens.is_empty() {
+                                // Constrain first token to start with '{'
+                                *self
+                                    .json_open_tokens
+                                    .iter()
+                                    .max_by(|&&a, &&b| {
+                                        self.state.logits[a as usize]
+                                            .total_cmp(&self.state.logits[b as usize])
+                                    })
+                                    .unwrap()
+                            } else if req_temp <= 0.0 {
+                                sample_argmax(&self.state.logits)
                             } else {
-                                sample_top_p(&mut state.logits, req_temp, top_p, min_p, &mut rng_state)
+                                sample_top_p(
+                                    &mut self.state.logits,
+                                    req_temp,
+                                    self.top_p,
+                                    self.min_p,
+                                    self.rng_state,
+                                )
                             }
                         };
                         if cur_pos + 1 >= ptoks.len() {
-                            if tok.is_stop_token(next_tok) {
+                            if self.tok.is_stop_token(next_tok) {
                                 break;
                             }
                             recent.push(next_tok);
-                            let piece = tok.decode_piece(next_tok, prev);
-                            on_token(&piece);
+                            let mut piece = self.tok.decode_piece(next_tok, prev);
+                            let mut json_done = false;
+                            if json_mode {
+                                let mut cut_at = None;
+                                for (idx, ch) in piece.char_indices() {
+                                    if json_esc {
+                                        json_esc = false;
+                                        continue;
+                                    }
+                                    if json_in_str {
+                                        if ch == '\\' {
+                                            json_esc = true;
+                                        } else if ch == '"' {
+                                            json_in_str = false;
+                                        }
+                                        continue;
+                                    }
+                                    match ch {
+                                        '"' => json_in_str = true,
+                                        '{' => {
+                                            json_started = true;
+                                            json_depth += 1;
+                                        }
+                                        '}' => {
+                                            json_depth -= 1;
+                                            if json_started && json_depth <= 0 {
+                                                cut_at = Some(idx + ch.len_utf8());
+                                                json_done = true;
+                                                break;
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                if let Some(end) = cut_at {
+                                    piece.truncate(end);
+                                }
+                            }
                             out_text.push_str(&piece);
+                            if !on_token(&piece) {
+                                // Client cancelled (Stop button clicked!) -> halt GPU immediately!
+                                break;
+                            }
+                            if json_done {
+                                break;
+                            }
                             if out_text.ends_with("\nUser:") {
                                 out_text.truncate(out_text.len() - 6);
                                 break;
@@ -648,7 +773,7 @@ fn main() {
                             mstats.vram_hit_rate_pct(),
                             mstats.hit_rate_pct()
                         )
-                    } else if gpu_moe.as_ref().map(|g| g.is_static_full_vram).unwrap_or(false) {
+                    } else if self.gpu_moe.as_ref().map(|g| g.is_static_full_vram).unwrap_or(false) {
                         "Static Full-VRAM 1-Submit".to_string()
                     } else {
                         "Tier 1 VRAM".to_string()
@@ -661,7 +786,86 @@ fn main() {
                         secs: t_gen.elapsed().as_secs_f64(),
                         cache_summary,
                     }
-                },
+                }
+
+                fn embed(&mut self, text: &str) -> (Vec<f32>, usize) {
+                    let toks = self.tok.encode(text, self.tok.add_bos_default);
+                    if toks.is_empty() {
+                        return (vec![0.0; self.cfg.dim], 0);
+                    }
+                    // Embedding overwrites KV cache slots 0..toks.len() -> reset prefix cache
+                    self.cached_tokens.clear();
+                    let n = toks.len().min(self.effective_max_seq);
+                    let mut hidden = vec![0.0f32; self.cfg.dim];
+
+                    if !self.cfg.is_moe()
+                        && self.gpu.as_ref().map(|g| g.n_gpu_layers == self.cfg.n_layers).unwrap_or(false)
+                    {
+                        let g = self.gpu.as_ref().unwrap();
+                        let n_pre = n.saturating_sub(1);
+                        let mut pos = 0usize;
+                        let mut batch_buf = Vec::with_capacity(MAX_PREFILL_BATCH * self.cfg.dim);
+                        while pos < n_pre {
+                            let bs = (n_pre - pos).min(MAX_PREFILL_BATCH);
+                            batch_buf.clear();
+                            for k in 0..bs {
+                                self.model.embed_token_only(toks[pos + k], self.state);
+                                batch_buf.extend_from_slice(&self.state.x);
+                            }
+                            g.prefill_batch(&batch_buf, pos, bs);
+                            pos += bs;
+                        }
+                        self.model.embed_token_only(toks[n - 1], self.state);
+                        g.run_hidden(&self.state.x, n - 1, &mut hidden);
+                    } else {
+                        // Mean-pooled token embeddings fallback for CPU/MoE
+                        for &t in &toks[..n] {
+                            self.model.embed_token_only(t, self.state);
+                            for i in 0..self.cfg.dim {
+                                hidden[i] += self.state.x[i];
+                            }
+                        }
+                        let inv = 1.0 / n as f32;
+                        for v in &mut hidden {
+                            *v *= inv;
+                        }
+                    }
+
+                    // L2-normalize so cosine similarity == dot product!
+                    let norm = hidden.iter().map(|v| v * v).sum::<f32>().sqrt();
+                    if norm > 1e-12 {
+                        for v in &mut hidden {
+                            *v /= norm;
+                        }
+                    }
+                    (hidden, n)
+                }
+            }
+
+            let mut backend = EngineBackend {
+                model: &model,
+                cfg: &cfg,
+                tok: &tok,
+                state: &mut state,
+                gpu: &gpu,
+                gpu_moe: &mut gpu_moe,
+                step_forward: &mut step_forward,
+                cached_tokens: Vec::new(),
+                effective_max_seq,
+                repeat_penalty,
+                top_p,
+                min_p,
+                rng_state: &mut rng_state,
+                json_open_tokens: &json_open_tokens,
+            };
+
+            let res = server::run_http_server(
+                port,
+                &model_name,
+                &available_models,
+                tok.chat_template,
+                no_think,
+                &mut backend,
             );
             if let Err(e) = res {
                 eprintln!("Server error: {e}");
@@ -862,10 +1066,10 @@ fn main() {
                 prefill_time = prefill_t0.elapsed().as_secs_f64();
                 let dec_t0 = Instant::now();
 
-                // 2. Speculative Draft -> Batched Verify -> Exact Acceptance Loop!
+                // 2. Speculative Draft -> Batched Verify -> Exact Acceptance Loop (GPU-side Argmax: 20-byte readback!)
                 let mut cur_tok = prompt_tokens[pos];
                 let mut prev_tok = if pos > 0 { Some(prompt_tokens[pos - 1]) } else { None };
-                let mut verify_logits = vec![0.0f32; (draft_k + 1) * cfg.vocab_size];
+                let mut verify_tokens = vec![0u32; draft_k + 1];
                 let mut total_drafted = 0usize;
                 let mut total_accepted = 0usize;
                 let mut verify_steps = 0usize;
@@ -875,8 +1079,10 @@ fn main() {
                     if k == 0 {
                         // Final single token
                         model.embed_token_only(cur_tok, &mut state);
-                        g.run_forward(&state.x, pos, &mut state.xb, &mut state.logits);
-                        let next_tok = sample_argmax(&state.logits);
+                        let next_tok = g.run_forward_argmax(&state.x, pos).unwrap_or_else(|| {
+                            g.run_forward(&state.x, pos, &mut state.xb, &mut state.logits);
+                            sample_argmax(&state.logits)
+                        });
                         if !tok.is_stop_token(next_tok) {
                             print!("{}", tok.decode_piece(next_tok, prev_tok));
                             let _ = io::stdout().flush();
@@ -885,19 +1091,28 @@ fn main() {
                         break;
                     }
 
-                    // Draft K tokens on the tiny fast draft model!
+                    // Draft K tokens on the tiny fast draft model (4-byte GPU argmax readback!)
                     let mut drafted = Vec::with_capacity(k);
                     let mut d_tok = cur_tok;
                     for d_i in 0..k {
                         draft_model.embed_token_only(d_tok, &mut draft_state);
-                        draft_gpu.run_forward(&draft_state.x, pos + d_i, &mut draft_state.xb, &mut draft_state.logits);
-                        let next_d = sample_argmax(&draft_state.logits);
+                        let next_d = draft_gpu
+                            .run_forward_argmax(&draft_state.x, pos + d_i)
+                            .unwrap_or_else(|| {
+                                draft_gpu.run_forward(
+                                    &draft_state.x,
+                                    pos + d_i,
+                                    &mut draft_state.xb,
+                                    &mut draft_state.logits,
+                                );
+                                sample_argmax(&draft_state.logits)
+                            });
                         drafted.push(next_d);
                         d_tok = next_d;
                     }
                     total_drafted += k;
 
-                    // Verify `[cur_tok, drafted[0..k]]` in ONE batched Target GPU pass!
+                    // Verify `[cur_tok, drafted[0..k]]` in ONE batched Target GPU pass (20-byte readback!)
                     let bs = k + 1;
                     t_batch.clear();
                     model.embed_token_only(cur_tok, &mut state);
@@ -906,15 +1121,14 @@ fn main() {
                         model.embed_token_only(dt, &mut state);
                         t_batch.extend_from_slice(&state.x);
                     }
-                    g.forward_batch_logits(&t_batch, pos, bs, &mut verify_logits[..bs * cfg.vocab_size]);
+                    g.forward_batch_argmax(&t_batch, pos, bs, &mut verify_tokens[..bs]);
                     verify_steps += 1;
 
                     // Exact lossless greedy verification (100% bit-exact with target model!)
                     let mut all_accepted = true;
                     let mut stop_hit = false;
                     for i in 0..k {
-                        let t_logits = &verify_logits[i * cfg.vocab_size..(i + 1) * cfg.vocab_size];
-                        let target_tok = sample_argmax(t_logits);
+                        let target_tok = verify_tokens[i];
                         if target_tok == drafted[i] {
                             total_accepted += 1;
                             if tok.is_stop_token(target_tok) {
@@ -948,8 +1162,7 @@ fn main() {
                     }
                     if all_accepted {
                         // All K drafted tokens matched -> emit FREE BONUS token from slot `k`!
-                        let bonus_logits = &verify_logits[k * cfg.vocab_size..(k + 1) * cfg.vocab_size];
-                        let bonus_tok = sample_argmax(bonus_logits);
+                        let bonus_tok = verify_tokens[k];
                         if tok.is_stop_token(bonus_tok) {
                             break;
                         }

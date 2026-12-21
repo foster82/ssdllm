@@ -121,13 +121,18 @@ pub struct GpuEngine {
     pipe_dense_gu_q4_1: wgpu::ComputePipeline,
     pipe_dense_gu_q4_k: wgpu::ComputePipeline,
     pipe_dense_gu_q8_0: wgpu::ComputePipeline,
+    pipe_argmax_s1: wgpu::ComputePipeline,
+    pipe_argmax_s2: wgpu::ComputePipeline,
 
     buf_x: wgpu::Buffer,
+    buf_xb: wgpu::Buffer,
     u_pos: wgpu::Buffer,
     buf_logits: Option<wgpu::Buffer>,
+    buf_argmax_out: Option<wgpu::Buffer>,
 
     stage_x: wgpu::Buffer,
     stage_logits: Option<wgpu::Buffer>,
+    stage_argmax: Option<wgpu::Buffer>,
 
     bg_add_xb2: wgpu::BindGroup,
     bg_add_xb: wgpu::BindGroup,
@@ -141,6 +146,8 @@ pub struct GpuEngine {
     bg_out_norm: Option<wgpu::BindGroup>,
     bg_out_norm_batch: Option<wgpu::BindGroup>,
     out_proj: Option<QuantBinding>,
+    bg_argmax_s1: Option<wgpu::BindGroup>,
+    bg_argmax_s2: Option<wgpu::BindGroup>,
 
     dim: usize,
     kv_dim: usize,
@@ -267,6 +274,8 @@ impl GpuEngine {
         let pipe_dense_gu_q4_1 = make_pipeline("dense_gate_up_swiglu_q4_1");
         let pipe_dense_gu_q4_k = make_pipeline("dense_gate_up_swiglu_q4_k");
         let pipe_dense_gu_q8_0 = make_pipeline("dense_gate_up_swiglu_q8_0");
+        let pipe_argmax_s1 = make_pipeline("argmax_stage1");
+        let pipe_argmax_s2 = make_pipeline("argmax_stage2");
         let l_dense_gu_q4_1 = pipe_dense_gu_q4_1.get_bind_group_layout(0);
         let l_dense_gu_q4_k = pipe_dense_gu_q4_k.get_bind_group_layout(0);
         let l_dense_gu_q8_0 = pipe_dense_gu_q8_0.get_bind_group_layout(0);
@@ -569,9 +578,13 @@ impl GpuEngine {
 
         let mut buf_logits = None;
         let mut stage_logits = None;
+        let mut buf_argmax_out = None;
+        let mut stage_argmax = None;
         let mut bg_out_norm = None;
         let mut bg_out_norm_batch = None;
         let mut out_proj = None;
+        let mut bg_argmax_s1 = None;
+        let mut bg_argmax_s2 = None;
         let mut has_output_head = false;
 
         if offload_output_head && QuantPipe::from_ggml(model.output.dtype).is_ok() {
@@ -585,11 +598,39 @@ impl GpuEngine {
             let b_onorm = upload_f32_buf(&device, &model.output_norm, &mut vram_bytes);
             let op = bind_matrix(model.output.bytes, model.output.dtype, dim, vocab_size, &buf_xb, &bl, &mut vram_bytes)?;
 
+            // GPU-side 2-stage Argmax buffers (64 groups × 8 tokens = 2 KB!)
+            let am_groups = 64u32;
+            let u_am = make_uniform_u32(&device, "u_argmax", &[vocab_size as u32, am_groups, 0, 0]);
+            let b_am_pval = make_f32_buf("am_pval", am_groups as usize * MAX_PREFILL_BATCH);
+            let b_am_pidx = make_f32_buf("am_pidx", am_groups as usize * MAX_PREFILL_BATCH);
+            let b_am_out = make_f32_buf("am_out", MAX_PREFILL_BATCH);
+            let s_am = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("stage_argmax"),
+                size: (MAX_PREFILL_BATCH * 4) as u64,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let l_am1 = pipe_argmax_s1.get_bind_group_layout(0);
+            let l_am2 = pipe_argmax_s2.get_bind_group_layout(0);
+            bg_argmax_s1 = Some(make_4_bg(&device, &l_am1, &u_am, &bl, &b_am_pval, &b_am_pidx));
+            bg_argmax_s2 = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("bg_argmax_s2"),
+                layout: &l_am2,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: u_am.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 2, resource: b_am_pval.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 3, resource: b_am_pidx.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 4, resource: b_am_out.as_entire_binding() },
+                ],
+            }));
+
             bg_out_norm = Some(make_4_bg(&device, &norm_layout, &u_norm, &buf_x, &b_onorm, &buf_xb));
             bg_out_norm_batch = Some(make_4_bg(&device, &norm_batch_layout, &u_norm, &buf_x, &b_onorm, &buf_xb));
             out_proj = Some(op);
             buf_logits = Some(bl);
             stage_logits = Some(sl);
+            buf_argmax_out = Some(b_am_out);
+            stage_argmax = Some(s_am);
             has_output_head = true;
         }
 
@@ -628,11 +669,16 @@ impl GpuEngine {
             pipe_dense_gu_q4_1,
             pipe_dense_gu_q4_k,
             pipe_dense_gu_q8_0,
+            pipe_argmax_s1,
+            pipe_argmax_s2,
             buf_x,
+            buf_xb,
             u_pos,
             buf_logits,
+            buf_argmax_out,
             stage_x,
             stage_logits,
+            stage_argmax,
             bg_add_xb2,
             bg_add_xb,
             bg_swiglu,
@@ -643,6 +689,8 @@ impl GpuEngine {
             bg_out_norm,
             bg_out_norm_batch,
             out_proj,
+            bg_argmax_s1,
+            bg_argmax_s2,
             dim,
             kv_dim,
             hidden_dim,
@@ -913,6 +961,7 @@ impl GpuEngine {
 
     /// Batched forward pass returning logits for ALL `batch_size` tokens in ONE GPU submit!
     /// Powers **Lossless Speculative Decoding** (`--draft`): verifies `K + 1` tokens per weight read!
+    #[allow(dead_code)]
     pub fn forward_batch_logits(
         &self,
         xs: &[f32],
@@ -1017,6 +1066,189 @@ impl GpuEngine {
             logits_batch_out.copy_from_slice(&bytes_as_f32(bytes)[..batch_size * self.vocab_size]);
         });
         true
+    }
+
+    /// Single-token forward + GPU-side Argmax: reads back just **4 bytes** (`u32`)
+    /// instead of 608 KB of `f32` logits! Powers ultra-fast greedy decoding & Draft models.
+    pub fn run_forward_argmax(&self, x_in: &[f32], pos: usize) -> Option<u32> {
+        if !self.has_output_head || self.n_gpu_layers != self.n_total_layers {
+            return None;
+        }
+        self.queue.write_buffer(&self.buf_x, 0, f32_as_bytes(x_in));
+        self.queue
+            .write_buffer(&self.u_pos, 0, u32_as_bytes(&[pos as u32, 1, 0, 0]));
+
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = enc.begin_compute_pass(&Default::default());
+            self.encode_all_layers(&mut pass);
+
+            pass.set_pipeline(&self.pipe_rmsnorm);
+            pass.set_bind_group(0, self.bg_out_norm.as_ref().unwrap(), &[]);
+            pass.dispatch_workgroups(1, 1, 1);
+
+            self.dispatch_quant(&mut pass, self.out_proj.as_ref().unwrap(), self.vocab_size);
+
+            pass.set_pipeline(&self.pipe_argmax_s1);
+            pass.set_bind_group(0, self.bg_argmax_s1.as_ref().unwrap(), &[]);
+            pass.dispatch_workgroups(64, 1, 1);
+
+            pass.set_pipeline(&self.pipe_argmax_s2);
+            pass.set_bind_group(0, self.bg_argmax_s2.as_ref().unwrap(), &[]);
+            pass.dispatch_workgroups(1, 1, 1);
+        }
+
+        let bo = self.buf_argmax_out.as_ref().unwrap();
+        let so = self.stage_argmax.as_ref().unwrap();
+        enc.copy_buffer_to_buffer(bo, 0, so, 0, 4);
+        self.queue.submit(Some(enc.finish()));
+        let mut tok = 0u32;
+        readback_staging(&self.device, so, |bytes| {
+            tok = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        });
+        Some(tok)
+    }
+
+    /// Batched forward + GPU-side Argmax: verifies `K + 1` tokens in ONE GPU submit
+    /// and reads back only `4 * (K + 1)` bytes (**20 bytes** instead of 3.04 MB!).
+    pub fn forward_batch_argmax(
+        &self,
+        xs: &[f32],
+        start_pos: usize,
+        batch_size: usize,
+        out_tokens: &mut [u32],
+    ) -> bool {
+        if !self.has_output_head || self.n_gpu_layers != self.n_total_layers {
+            return false;
+        }
+        debug_assert!(batch_size >= 1 && batch_size <= MAX_PREFILL_BATCH);
+        debug_assert_eq!(xs.len(), batch_size * self.dim);
+        debug_assert_eq!(out_tokens.len(), batch_size);
+
+        self.queue.write_buffer(&self.buf_x, 0, f32_as_bytes(xs));
+        self.queue.write_buffer(
+            &self.u_pos,
+            0,
+            u32_as_bytes(&[start_pos as u32, batch_size as u32, 0, 0]),
+        );
+
+        let bs = batch_size as u32;
+        let rope_groups = (((self.dim / 2) + 255) / 256) as u32;
+        let dim_groups = ((self.dim + 255) / 256) as u32;
+        let kv_groups = ((self.kv_dim + 255) / 256) as u32;
+        let hid_groups = ((self.hidden_dim + 255) / 256) as u32;
+
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = enc.begin_compute_pass(&Default::default());
+            for layer in &self.layers {
+                pass.set_pipeline(&self.pipe_rmsnorm_batch);
+                pass.set_bind_group(0, &layer.bg_attn_norm_batch, &[]);
+                pass.dispatch_workgroups(bs, 1, 1);
+
+                self.dispatch_quant_batch(&mut pass, &layer.wq, self.dim);
+                self.dispatch_quant_batch(&mut pass, &layer.wk, self.kv_dim);
+                self.dispatch_quant_batch(&mut pass, &layer.wv, self.kv_dim);
+
+                if let Some(ref bg) = layer.bg_add_bq_batch {
+                    pass.set_pipeline(&self.pipe_vec_bias_batch);
+                    pass.set_bind_group(0, bg, &[]);
+                    pass.dispatch_workgroups(dim_groups, bs, 1);
+                }
+                if let Some(ref bg) = layer.bg_add_bk_batch {
+                    pass.set_pipeline(&self.pipe_vec_bias_batch);
+                    pass.set_bind_group(0, bg, &[]);
+                    pass.dispatch_workgroups(kv_groups, bs, 1);
+                }
+                if let Some(ref bg) = layer.bg_add_bv_batch {
+                    pass.set_pipeline(&self.pipe_vec_bias_batch);
+                    pass.set_bind_group(0, bg, &[]);
+                    pass.dispatch_workgroups(kv_groups, bs, 1);
+                }
+
+                pass.set_pipeline(&self.pipe_rope_kv_batch);
+                pass.set_bind_group(0, &layer.bg_rope_kv_batch, &[]);
+                pass.dispatch_workgroups(rope_groups, bs, 1);
+
+                pass.set_pipeline(&self.pipe_gqa_attn_batch);
+                pass.set_bind_group(0, &layer.bg_gqa_attn_batch, &[]);
+                pass.dispatch_workgroups(self.n_heads as u32, bs, 1);
+
+                self.dispatch_quant_batch(&mut pass, &layer.wo, self.dim);
+
+                pass.set_pipeline(&self.pipe_vec_add_batch);
+                pass.set_bind_group(0, &self.bg_add_xb2_batch, &[]);
+                pass.dispatch_workgroups(dim_groups, bs, 1);
+
+                pass.set_pipeline(&self.pipe_rmsnorm_batch);
+                pass.set_bind_group(0, &layer.bg_ffn_norm_batch, &[]);
+                pass.dispatch_workgroups(bs, 1, 1);
+
+                self.dispatch_quant_batch(&mut pass, &layer.w_gate, self.hidden_dim);
+                self.dispatch_quant_batch(&mut pass, &layer.w_up, self.hidden_dim);
+
+                pass.set_pipeline(&self.pipe_swiglu_batch);
+                pass.set_bind_group(0, &self.bg_swiglu_batch, &[]);
+                pass.dispatch_workgroups(hid_groups, bs, 1);
+
+                self.dispatch_quant_batch(&mut pass, &layer.w_down, self.dim);
+
+                pass.set_pipeline(&self.pipe_vec_add_batch);
+                pass.set_bind_group(0, &self.bg_add_xb_batch, &[]);
+                pass.dispatch_workgroups(dim_groups, bs, 1);
+            }
+
+            pass.set_pipeline(&self.pipe_rmsnorm_batch);
+            pass.set_bind_group(0, self.bg_out_norm_batch.as_ref().unwrap(), &[]);
+            pass.dispatch_workgroups(bs, 1, 1);
+
+            self.dispatch_quant_batch(&mut pass, self.out_proj.as_ref().unwrap(), self.vocab_size);
+
+            pass.set_pipeline(&self.pipe_argmax_s1);
+            pass.set_bind_group(0, self.bg_argmax_s1.as_ref().unwrap(), &[]);
+            pass.dispatch_workgroups(64, bs, 1);
+
+            pass.set_pipeline(&self.pipe_argmax_s2);
+            pass.set_bind_group(0, self.bg_argmax_s2.as_ref().unwrap(), &[]);
+            pass.dispatch_workgroups(1, bs, 1);
+        }
+
+        let bo = self.buf_argmax_out.as_ref().unwrap();
+        let so = self.stage_argmax.as_ref().unwrap();
+        enc.copy_buffer_to_buffer(bo, 0, so, 0, (batch_size * 4) as u64);
+        self.queue.submit(Some(enc.finish()));
+        readback_staging(&self.device, so, |bytes| {
+            for i in 0..batch_size {
+                let o = i * 4;
+                out_tokens[i] = u32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]]);
+            }
+        });
+        true
+    }
+
+    /// Runs all layers + final output RMSNorm and returns the final hidden state (`dim` floats).
+    /// Powers `/v1/embeddings`!
+    pub fn run_hidden(&self, x_in: &[f32], pos: usize, out_hidden: &mut [f32]) {
+        self.queue.write_buffer(&self.buf_x, 0, f32_as_bytes(x_in));
+        self.queue
+            .write_buffer(&self.u_pos, 0, u32_as_bytes(&[pos as u32, 0, 0, 0]));
+
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = enc.begin_compute_pass(&Default::default());
+            self.encode_all_layers(&mut pass);
+            if let Some(ref bg) = self.bg_out_norm {
+                pass.set_pipeline(&self.pipe_rmsnorm);
+                pass.set_bind_group(0, bg, &[]);
+                pass.dispatch_workgroups(1, 1, 1);
+            }
+        }
+        let src = if self.bg_out_norm.is_some() { &self.buf_xb } else { &self.buf_x };
+        enc.copy_buffer_to_buffer(src, 0, &self.stage_x, 0, (self.dim * 4) as u64);
+        self.queue.submit(Some(enc.finish()));
+        readback_staging(&self.device, &self.stage_x, |bytes| {
+            out_hidden.copy_from_slice(&bytes_as_f32(bytes)[..self.dim]);
+        });
     }
 
     /// Fast Zero-Readback Prefill for prompt tokens `0..N-2` when ALL layers are

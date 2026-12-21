@@ -6,90 +6,156 @@
 <title>ssdllm — Local 3-Tier LLM Engine</title>
 <style>
   :root {
-    --bg: #0d1117; --panel: #161b22; --border: #30363d;
+    --bg: #0d1117; --panel: #161b22; --panel2: #10151c; --border: #30363d;
     --text: #e6edf3; --muted: #8b949e; --accent: #58a6ff;
-    --user: #1f3a5f; --ai: #161b22; --green: #3fb950; --amber: #d29922;
+    --user: #1f3a5f; --ai: #161b22; --green: #3fb950; --amber: #d29922; --red: #f85149;
   }
   * { box-sizing: border-box; margin: 0; padding: 0; }
   body {
     background: var(--bg); color: var(--text);
     font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-    display: flex; flex-direction: column; height: 100vh;
+    display: flex; flex-direction: column; height: 100vh; overflow: hidden;
   }
   header {
     background: var(--panel); border-bottom: 1px solid var(--border);
-    padding: 12px 20px; display: flex; align-items: center; justify-content: space-between;
-    flex-wrap: wrap; gap: 10px;
+    padding: 10px 16px; display: flex; align-items: center; justify-content: space-between;
+    flex-wrap: wrap; gap: 10px; flex-shrink: 0;
   }
   .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 1.05rem; }
-  .badge {
-    font-size: 0.75rem; padding: 3px 8px; border-radius: 999px;
-    background: #21262d; border: 1px solid var(--border); color: var(--accent);
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  .icon-btn {
+    background: #21262d; color: var(--text); border: 1px solid var(--border);
+    border-radius: 6px; padding: 4px 9px; cursor: pointer; font-size: 0.9rem;
   }
-  .controls { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; font-size: 0.85rem; color: var(--muted); }
-  .controls label { display: flex; align-items: center; gap: 5px; }
+  .icon-btn:hover { border-color: var(--accent); }
+  select.model-select {
+    font-size: 0.78rem; padding: 4px 8px; border-radius: 6px;
+    background: #21262d; border: 1px solid var(--border); color: var(--accent);
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; max-width: 280px; cursor: pointer;
+  }
+  .controls { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; font-size: 0.83rem; color: var(--muted); }
+  .controls label { display: flex; align-items: center; gap: 5px; cursor: pointer; }
   .controls input[type="number"] {
-    width: 64px; background: var(--bg); color: var(--text);
+    width: 62px; background: var(--bg); color: var(--text);
     border: 1px solid var(--border); border-radius: 6px; padding: 3px 6px;
   }
   button {
     background: var(--accent); color: #0d1117; border: none; border-radius: 6px;
-    padding: 6px 12px; font-weight: 600; cursor: pointer; font-size: 0.85rem;
+    padding: 6px 14px; font-weight: 600; cursor: pointer; font-size: 0.85rem;
   }
   button.secondary { background: #21262d; color: var(--text); border: 1px solid var(--border); }
+  button.danger { background: var(--red); color: #fff; }
   button:disabled { opacity: 0.5; cursor: not-allowed; }
   #telemetry {
-    background: #10151c; border-bottom: 1px solid var(--border);
-    padding: 6px 20px; font-size: 0.78rem; color: var(--muted);
+    background: var(--panel2); border-bottom: 1px solid var(--border);
+    padding: 6px 16px; font-size: 0.76rem; color: var(--muted);
     font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-    display: flex; gap: 18px; flex-wrap: wrap;
+    display: flex; gap: 18px; flex-wrap: wrap; flex-shrink: 0;
   }
   #telemetry span b { color: var(--green); }
+  .workspace { display: flex; flex: 1; min-height: 0; }
+  #sidebar {
+    width: 240px; background: var(--panel2); border-right: 1px solid var(--border);
+    display: flex; flex-direction: column; flex-shrink: 0; transition: width 0.15s ease;
+  }
+  #sidebar.collapsed { width: 0; overflow: hidden; border-right: none; }
+  .sb-head {
+    padding: 10px; border-bottom: 1px solid var(--border);
+    display: flex; justify-content: space-between; align-items: center;
+  }
+  .sb-head button { width: 100%; }
+  #chat-list { flex: 1; overflow-y: auto; padding: 6px; display: flex; flex-direction: column; gap: 4px; }
+  .chat-item {
+    display: flex; align-items: center; justify-content: space-between; gap: 6px;
+    padding: 7px 9px; border-radius: 6px; cursor: pointer; font-size: 0.83rem;
+    color: var(--muted); border: 1px solid transparent;
+  }
+  .chat-item:hover { background: #1c2128; color: var(--text); }
+  .chat-item.active { background: #21262d; color: var(--text); border-color: var(--border); }
+  .chat-item-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
+  .chat-del {
+    background: none; border: none; color: var(--muted); padding: 0 4px;
+    font-size: 0.95rem; cursor: pointer; opacity: 0.6;
+  }
+  .chat-del:hover { color: var(--red); opacity: 1; }
+  .main-col { flex: 1; display: flex; flex-direction: column; min-width: 0; }
+  #toast {
+    display: none; background: #1c2d42; border-bottom: 1px solid #2d5585;
+    padding: 8px 16px; font-size: 0.82rem; color: var(--text);
+    align-items: center; justify-content: space-between; gap: 10px;
+  }
+  #toast code {
+    background: var(--bg); padding: 2px 6px; border-radius: 4px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--accent);
+  }
   #chat {
     flex: 1; overflow-y: auto; padding: 20px;
     display: flex; flex-direction: column; gap: 14px; max-width: 920px; width: 100%; margin: 0 auto;
   }
   .msg {
     padding: 12px 16px; border-radius: 10px; line-height: 1.55;
-    max-width: 88%; white-space: pre-wrap; word-wrap: break-word; font-size: 0.95rem;
+    max-width: 90%; white-space: pre-wrap; word-wrap: break-word; font-size: 0.94rem;
   }
   .msg.user { align-self: flex-end; background: var(--user); border: 1px solid #2d5585; }
-  .msg.assistant { align-self: flex-start; background: var(--ai); border: 1px solid var(--border); }
-  .msg pre {
-    background: #0d1117; border: 1px solid var(--border); border-radius: 6px;
-    padding: 10px; margin: 8px 0; overflow-x: auto; font-size: 0.85rem;
+  .msg.assistant { align-self: flex-start; background: var(--ai); border: 1px solid var(--border); width: fit-content; }
+  .code-wrap {
+    margin: 8px 0; border: 1px solid var(--border); border-radius: 7px; overflow: hidden;
+    background: #0d1117; white-space: normal;
+  }
+  .code-head {
+    background: #1c2128; border-bottom: 1px solid var(--border);
+    padding: 4px 10px; display: flex; align-items: center; justify-content: space-between;
+    font-size: 0.75rem; color: var(--muted);
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+  .copy-btn {
+    background: #21262d; color: var(--text); border: 1px solid var(--border);
+    border-radius: 4px; padding: 2px 8px; font-size: 0.72rem; cursor: pointer; font-weight: 500;
+  }
+  .copy-btn:hover { border-color: var(--accent); color: var(--accent); }
+  .code-wrap pre {
+    padding: 10px 12px; overflow-x: auto; font-size: 0.84rem; white-space: pre; margin: 0;
   }
   .msg code {
     font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-    background: #0d1117; padding: 1px 4px; border-radius: 4px; font-size: 0.88em;
+    background: #0d1117; padding: 1px 4px; border-radius: 4px; font-size: 0.87em;
   }
-  .msg pre code { padding: 0; background: none; }
+  .code-wrap pre code { padding: 0; background: none; }
+  details.think-box {
+    background: #10151c; border: 1px solid var(--border); border-left: 3px solid var(--amber);
+    border-radius: 6px; padding: 6px 10px; margin-bottom: 8px; font-size: 0.85rem; color: var(--muted);
+  }
+  details.think-box summary {
+    cursor: pointer; font-weight: 600; color: var(--amber); user-select: none;
+  }
+  details.think-box .think-body {
+    margin-top: 6px; white-space: pre-wrap; line-height: 1.45;
+  }
   footer {
-    background: var(--panel); border-top: 1px solid var(--border); padding: 12px 20px;
+    background: var(--panel); border-top: 1px solid var(--border); padding: 12px 16px; flex-shrink: 0;
   }
-  .input-wrap {
-    max-width: 920px; margin: 0 auto; display: flex; gap: 10px;
-  }
+  .input-wrap { max-width: 920px; margin: 0 auto; display: flex; gap: 10px; }
   textarea {
     flex: 1; background: var(--bg); color: var(--text);
     border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px;
-    font-family: inherit; font-size: 0.95rem; resize: none; height: 48px;
+    font-family: inherit; font-size: 0.94rem; resize: none; height: 48px;
   }
   textarea:focus { outline: 1px solid var(--accent); }
+  @media (max-width: 720px) { #sidebar { position: absolute; z-index: 20; height: calc(100vh - 96px); } }
 </style>
 </head>
 <body>
 <header>
   <div class="brand">
+    <button class="icon-btn" onclick="toggleSidebar()" title="Toggle Chat History">☰</button>
     <span>⚡ ssdllm</span>
-    <span class="badge" id="model-name">loading...</span>
+    <select class="model-select" id="model-select" onchange="onModelPick()"></select>
   </div>
   <div class="controls">
     <label>Temp <input id="temp" type="number" step="0.1" min="0" max="2" value="0.7" /></label>
     <label>Max <input id="max-toks" type="number" step="32" min="16" max="2048" value="256" /></label>
     <label><input id="no-think" type="checkbox" checked /> No-Think</label>
-    <button class="secondary" onclick="clearChat()">New Chat</button>
+    <label title="Force valid JSON object output"><input id="json-mode" type="checkbox" /> JSON</label>
+    <button class="secondary" onclick="newChat()">+ New Chat</button>
   </div>
 </header>
 <div id="telemetry">
@@ -98,37 +164,182 @@
   <span>KV Prefix Cache: <b id="st-prefix">—</b></span>
   <span>3-Tier Cache: <b id="st-cache">—</b></span>
 </div>
-<main id="chat"></main>
-<footer>
-  <div class="input-wrap">
-    <textarea id="prompt" placeholder="Ask anything... (Enter to send, Shift+Enter for newline)"></textarea>
-    <button id="send-btn" onclick="send()">Send</button>
+<div class="workspace">
+  <aside id="sidebar">
+    <div class="sb-head">
+      <button class="secondary" onclick="newChat()">+ New Chat</button>
+    </div>
+    <div id="chat-list"></div>
+  </aside>
+  <div class="main-col">
+    <div id="toast">
+      <span id="toast-msg"></span>
+      <div>
+        <button class="copy-btn" onclick="copyToastCmd()">Copy Command</button>
+        <button class="copy-btn" onclick="hideToast()">×</button>
+      </div>
+    </div>
+    <main id="chat"></main>
+    <footer>
+      <div class="input-wrap">
+        <textarea id="prompt" placeholder="Ask anything... (Enter to send, Shift+Enter for newline)"></textarea>
+        <button id="send-btn" onclick="onActionBtn()">Send</button>
+      </div>
+    </footer>
   </div>
-</footer>
+</div>
 <script>
-let messages = [];
+const STORAGE_KEY = "ssdllm_chats_v1";
+let chats = [];
+let activeChatId = null;
 let modelId = "ssdllm";
+let abortCtrl = null;
+let toastCmd = "";
+let codeStore = [];
+
+function loadChats() {
+  try { chats = JSON.parse(localStorage.getItem(STORAGE_KEY) || "[]"); } catch { chats = []; }
+  if (!chats.length) newChat(false);
+  else selectChat(chats[0].id);
+}
+function saveChats() {
+  try { localStorage.setItem(STORAGE_KEY, JSON.stringify(chats.slice(0, 40))); } catch {}
+  renderSidebar();
+}
+function activeChat() { return chats.find(c => c.id === activeChatId); }
+function newChat(render = true) {
+  const id = "c_" + Date.now() + "_" + Math.random().toString(36).slice(2, 6);
+  chats.unshift({ id, title: "New Chat", messages: [] });
+  activeChatId = id;
+  saveChats();
+  if (render) {
+    document.getElementById("chat").innerHTML = "";
+    document.getElementById("st-state").textContent = "Ready";
+    document.getElementById("prompt").focus();
+  }
+}
+function selectChat(id) {
+  activeChatId = id;
+  const c = activeChat();
+  const box = document.getElementById("chat");
+  box.innerHTML = "";
+  if (c) {
+    for (const m of c.messages) appendMsg(m.role, m.content);
+  }
+  renderSidebar();
+}
+function deleteChat(id, ev) {
+  ev.stopPropagation();
+  chats = chats.filter(c => c.id !== id);
+  if (!chats.length) newChat(true);
+  else if (activeChatId === id) selectChat(chats[0].id);
+  else saveChats();
+}
+function renderSidebar() {
+  const list = document.getElementById("chat-list");
+  list.innerHTML = "";
+  for (const c of chats) {
+    const item = document.createElement("div");
+    item.className = "chat-item" + (c.id === activeChatId ? " active" : "");
+    item.onclick = () => selectChat(c.id);
+    const title = document.createElement("span");
+    title.className = "chat-item-title";
+    title.textContent = c.title || "New Chat";
+    const del = document.createElement("button");
+    del.className = "chat-del";
+    del.textContent = "×";
+    del.title = "Delete chat";
+    del.onclick = (e) => deleteChat(c.id, e);
+    item.appendChild(title);
+    item.appendChild(del);
+    list.appendChild(item);
+  }
+}
+function toggleSidebar() {
+  document.getElementById("sidebar").classList.toggle("collapsed");
+}
 
 fetch("/v1/models").then(r => r.json()).then(d => {
-  if (d.data && d.data[0]) {
+  const sel = document.getElementById("model-select");
+  sel.innerHTML = "";
+  if (d.data && d.data.length) {
     modelId = d.data[0].id;
-    document.getElementById("model-name").textContent = modelId;
+    for (const m of d.data) {
+      const opt = document.createElement("option");
+      opt.value = m.id;
+      opt.textContent = (m.active ? "● " : "○ ") + m.id;
+      if (m.active) opt.selected = true;
+      sel.appendChild(opt);
+    }
   }
 }).catch(() => {});
+
+function onModelPick() {
+  const sel = document.getElementById("model-select");
+  if (sel.value === modelId) { hideToast(); return; }
+  toastCmd = `ssdllm serve models/${sel.value} --gpu-layers 99`;
+  document.getElementById("toast-msg").innerHTML =
+    `To switch to <b>${escapeHtml(sel.value)}</b>, restart server with: <code>${escapeHtml(toastCmd)}</code>`;
+  document.getElementById("toast").style.display = "flex";
+  sel.value = modelId;
+}
+function copyToastCmd() { navigator.clipboard?.writeText(toastCmd); }
+function hideToast() { document.getElementById("toast").style.display = "none"; }
 
 function escapeHtml(s) {
   return s.replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");
 }
-function renderMarkdown(text) {
-  const parts = text.split(/```(\w*)\n?([\s\S]*?)```/g);
+function copyCode(idx, btn) {
+  const txt = codeStore[idx] ?? "";
+  navigator.clipboard?.writeText(txt).then(() => {
+    btn.textContent = "Copied!";
+    setTimeout(() => { btn.textContent = "Copy"; }, 1400);
+  });
+}
+function renderMarkdown(text, streaming = false) {
+  // 1. Handle collapsible <think>...</think> reasoning blocks
   let html = "";
+  let rest = text;
+  const thinkOpen = rest.indexOf("<think>");
+  if (thinkOpen !== -1) {
+    const before = rest.slice(0, thinkOpen);
+    const afterOpen = rest.slice(thinkOpen + 7);
+    const thinkClose = afterOpen.indexOf("</think>");
+    if (thinkClose !== -1) {
+      const thought = afterOpen.slice(0, thinkClose).trim();
+      if (thought) {
+        html += `<details class="think-box"><summary>💭 Reasoning</summary><div class="think-body">${escapeHtml(thought)}</div></details>`;
+      }
+      rest = before + afterOpen.slice(thinkClose + 8).replace(/^\s+/, "");
+    } else {
+      const thought = afterOpen.trim();
+      html += `<details class="think-box" open><summary>💭 Thinking...</summary><div class="think-body">${escapeHtml(thought)}</div></details>`;
+      return html;
+    }
+  }
+
+  // 2. Auto-format pure JSON responses into a copyable code block
+  const trimmed = rest.trim();
+  if (!streaming && trimmed.startsWith("{") && trimmed.endsWith("}")) {
+    try {
+      const pretty = JSON.stringify(JSON.parse(trimmed), null, 2);
+      const id = codeStore.push(pretty) - 1;
+      return html + `<div class="code-wrap"><div class="code-head"><span>json</span><button class="copy-btn" onclick="copyCode(${id},this)">Copy</button></div><pre><code>${escapeHtml(pretty)}</code></pre></div>`;
+    } catch {}
+  }
+
+  // 3. Fenced code blocks with Copy button + inline markdown
+  const parts = rest.split(/```(\w*)\n?([\s\S]*?)```/g);
   for (let i = 0; i < parts.length; i += 3) {
     let prose = escapeHtml(parts[i])
       .replace(/`([^`]+)`/g, "<code>$1</code>")
       .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
     html += prose;
     if (i + 2 < parts.length) {
-      html += `<pre><code>${escapeHtml(parts[i + 2])}</code></pre>`;
+      const lang = parts[i + 1] || "code";
+      const code = parts[i + 2].replace(/\n$/, "");
+      const id = codeStore.push(code) - 1;
+      html += `<div class="code-wrap"><div class="code-head"><span>${escapeHtml(lang)}</span><button class="copy-btn" onclick="copyCode(${id},this)">Copy</button></div><pre><code>${escapeHtml(code)}</code></pre></div>`;
     }
   }
   return html;
@@ -136,27 +347,38 @@ function renderMarkdown(text) {
 function appendMsg(role, text) {
   const el = document.createElement("div");
   el.className = "msg " + role;
-  el.innerHTML = renderMarkdown(text);
+  el.innerHTML = renderMarkdown(text, false);
   const chat = document.getElementById("chat");
   chat.appendChild(el);
   chat.scrollTop = chat.scrollHeight;
   return el;
 }
-function clearChat() {
-  messages = [];
-  document.getElementById("chat").innerHTML = "";
-  document.getElementById("st-state").textContent = "Cleared";
+function onActionBtn() {
+  if (abortCtrl) {
+    abortCtrl.abort();
+    return;
+  }
+  send();
 }
 async function send() {
   const box = document.getElementById("prompt");
   const text = box.value.trim();
   if (!text) return;
   box.value = "";
-  messages.push({ role: "user", content: text });
+  const chatObj = activeChat();
+  if (!chatObj) return;
+  if (!chatObj.messages.length) {
+    chatObj.title = text.slice(0, 36) + (text.length > 36 ? "…" : "");
+  }
+  chatObj.messages.push({ role: "user", content: text });
+  saveChats();
   appendMsg("user", text);
+
   const aiEl = appendMsg("assistant", "");
   const btn = document.getElementById("send-btn");
-  btn.disabled = true;
+  btn.textContent = "⏹ Stop";
+  btn.className = "danger";
+  abortCtrl = new AbortController();
   document.getElementById("st-state").textContent = "Generating...";
   const t0 = performance.now();
   let full = "";
@@ -165,13 +387,15 @@ async function send() {
     const res = await fetch("/v1/chat/completions", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
+      signal: abortCtrl.signal,
       body: JSON.stringify({
         model: modelId,
-        messages,
+        messages: chatObj.messages,
         stream: true,
         temperature: parseFloat(document.getElementById("temp").value) || 0.7,
         max_tokens: parseInt(document.getElementById("max-toks").value) || 256,
-        no_think: document.getElementById("no-think").checked
+        no_think: document.getElementById("no-think").checked,
+        json_mode: document.getElementById("json-mode").checked
       })
     });
     const reader = res.body.getReader();
@@ -193,7 +417,7 @@ async function send() {
           if (delta) {
             full += delta;
             chunks++;
-            aiEl.innerHTML = renderMarkdown(full);
+            aiEl.innerHTML = renderMarkdown(full, true);
             const chat = document.getElementById("chat");
             chat.scrollTop = chat.scrollHeight;
             const dt = (performance.now() - t0) / 1000;
@@ -208,19 +432,33 @@ async function send() {
         } catch {}
       }
     }
-    messages.push({ role: "assistant", content: full });
+    aiEl.innerHTML = renderMarkdown(full, false);
+    chatObj.messages.push({ role: "assistant", content: full });
+    saveChats();
     document.getElementById("st-state").textContent = "Ready";
   } catch (e) {
-    aiEl.textContent = "Error: " + e.message;
-    document.getElementById("st-state").textContent = "Error";
+    if (e.name === "AbortError") {
+      aiEl.innerHTML = renderMarkdown(full, false);
+      if (full) {
+        chatObj.messages.push({ role: "assistant", content: full });
+        saveChats();
+      }
+      document.getElementById("st-state").textContent = "Stopped";
+    } else {
+      aiEl.textContent = "Error: " + e.message;
+      document.getElementById("st-state").textContent = "Error";
+    }
   } finally {
-    btn.disabled = false;
+    abortCtrl = null;
+    btn.textContent = "Send";
+    btn.className = "";
     box.focus();
   }
 }
 document.getElementById("prompt").addEventListener("keydown", e => {
-  if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(); }
+  if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); onActionBtn(); }
 });
+loadChats();
 </script>
 </body>
 </html>
