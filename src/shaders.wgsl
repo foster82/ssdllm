@@ -166,8 +166,8 @@ struct PosUniform {
 @group(0) @binding(2) var<storage, read_write> rope_q: array<f32>;
 @group(0) @binding(3) var<storage, read> rope_k: array<f32>;
 @group(0) @binding(4) var<storage, read> rope_v: array<f32>;
-@group(0) @binding(5) var<storage, read_write> rope_k_cache: array<f32>;
-@group(0) @binding(6) var<storage, read_write> rope_v_cache: array<f32>;
+@group(0) @binding(5) var<storage, read_write> rope_k_cache: array<u32>;
+@group(0) @binding(6) var<storage, read_write> rope_v_cache: array<u32>;
 
 @compute @workgroup_size(256)
 fn rope_and_kv_write(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -191,17 +191,19 @@ fn rope_and_kv_write(@builtin(global_invocation_id) gid: vec3<u32>) {
     rope_q[idx] = q0 * c - q1 * s;
     rope_q[idx + 1u] = q0 * s + q1 * c;
 
-    // Also rotate K and write K & V into this layer's VRAM KV Cache at slot `pos`.
+    // Also rotate K and write packed f16 K & V into this layer's VRAM KV Cache at slot `pos`.
     let total_kv_pairs = rope_cfg.n_kv_heads * half_head;
     if (p < total_kv_pairs) {
         let k0 = rope_k[idx];
         let k1 = rope_k[idx + 1u];
-        let cache_idx = rope_pos.pos * rope_cfg.kv_dim + idx;
-        rope_k_cache[cache_idx] = k0 * c - k1 * s;
-        rope_k_cache[cache_idx + 1u] = k0 * s + k1 * c;
-        rope_v_cache[cache_idx] = rope_v[idx];
-        rope_v_cache[cache_idx + 1u] = rope_v[idx + 1u];
+        let cache_u32 = pos_kv_u32_idx(rope_pos.pos, rope_cfg.kv_dim, p);
+        rope_k_cache[cache_u32] = pack2x16float(vec2<f32>(k0 * c - k1 * s, k0 * s + k1 * c));
+        rope_v_cache[cache_u32] = pack2x16float(vec2<f32>(rope_v[idx], rope_v[idx + 1u]));
     }
+}
+
+fn pos_kv_u32_idx(pos: u32, kv_dim: u32, pair_idx: u32) -> u32 {
+    return pos * (kv_dim >> 1u) + pair_idx;
 }
 
 // -----------------------------------------------------------------------------
@@ -210,12 +212,12 @@ fn rope_and_kv_write(@builtin(global_invocation_id) gid: vec3<u32>) {
 @group(0) @binding(0) var<uniform> attn_cfg: AttnConfig;
 @group(0) @binding(1) var<uniform> attn_pos: PosUniform;
 @group(0) @binding(2) var<storage, read> attn_q: array<f32>;
-@group(0) @binding(3) var<storage, read> attn_k_cache: array<f32>;
-@group(0) @binding(4) var<storage, read> attn_v_cache: array<f32>;
+@group(0) @binding(3) var<storage, read> attn_k_cache: array<u32>;
+@group(0) @binding(4) var<storage, read> attn_v_cache: array<u32>;
 @group(0) @binding(5) var<storage, read_write> attn_out: array<f32>;
 
 var<workgroup> s_q: array<f32, 128>;
-var<workgroup> s_att: array<f32, 2048>;
+var<workgroup> s_att: array<f32, 3072>;
 var<workgroup> s_red: array<f32, 64>;
 
 @compute @workgroup_size(64)
@@ -226,7 +228,8 @@ fn gqa_attention(
     let h = wid.x;
     let lid = lid_v.x;
     let head_dim = attn_cfg.head_dim;
-    let kv_dim = attn_cfg.kv_dim;
+    let half_d = head_dim >> 1u;
+    let kv_half = attn_cfg.kv_dim >> 1u;
     let kv_head = h / attn_cfg.kv_mul;
     let pos = attn_pos.pos;
     let seq_len = pos + 1u;
@@ -238,14 +241,15 @@ fn gqa_attention(
     }
     workgroupBarrier();
 
-    // Pass 1: Compute attention scores s_att[t] = dot(q, k_cache[t]) / sqrt(head_dim)
+    // Pass 1: Compute attention scores using packed f16 K cache (2x less VRAM bandwidth!)
     var local_max: f32 = -3.402823e+38;
-    let kv_head_off = kv_head * head_dim;
+    let kv_head_half = kv_head * half_d;
     for (var t = lid; t < seq_len; t += 64u) {
-        let k_base = t * kv_dim + kv_head_off;
+        let k_base = t * kv_half + kv_head_half;
         var score: f32 = 0.0;
-        for (var d = 0u; d < head_dim; d += 1u) {
-            score += s_q[d] * attn_k_cache[k_base + d];
+        for (var d = 0u; d < half_d; d += 1u) {
+            let kv = unpack2x16float(attn_k_cache[k_base + d]);
+            score += s_q[d * 2u] * kv.x + s_q[d * 2u + 1u] * kv.y;
         }
         score *= attn_cfg.inv_sqrt_d;
         s_att[t] = score;
@@ -296,12 +300,13 @@ fn gqa_attention(
     workgroupBarrier();
 
     // Pass 3: Weighted sum of past Value vectors -> attn_out (coalesced across d!)
-    for (var d = lid; d < head_dim; d += 64u) {
-        var acc: f32 = 0.0;
+    for (var d = lid; d < half_d; d += 64u) {
+        var acc = vec2<f32>(0.0, 0.0);
         for (var t = 0u; t < seq_len; t += 1u) {
-            acc += s_att[t] * attn_v_cache[t * kv_dim + kv_head_off + d];
+            acc += s_att[t] * unpack2x16float(attn_v_cache[t * kv_half + kv_head_half + d]);
         }
-        attn_out[q_base + d] = acc;
+        attn_out[q_base + d * 2u] = acc.x;
+        attn_out[q_base + d * 2u + 1u] = acc.y;
     }
 }
 
@@ -527,35 +532,40 @@ fn f32_matvec(
 @compute @workgroup_size(256)
 fn rope_neox_and_kv_write(@builtin(global_invocation_id) gid: vec3<u32>) {
     let p = gid.x;
-    let half_head = rope_cfg.head_dim / 2u;
-    let total_q_pairs = rope_cfg.n_heads * half_head;
-    if (p >= total_q_pairs) {
+    let half_head = rope_cfg.head_dim >> 1u;
+    let quarter_head = rope_cfg.head_dim >> 2u;
+    let total_q_quads = rope_cfg.n_heads * quarter_head;
+    if (p >= total_q_quads) {
         return;
     }
 
-    let head_idx = p / half_head;
-    let i = p % half_head;
-    let freq = 1.0 / pow(rope_cfg.freq_base, f32(2u * i) / f32(rope_cfg.head_dim));
-    let angle = f32(rope_pos.pos) * freq;
-    let c = cos(angle);
-    let s = sin(angle);
+    let head_idx = p / quarter_head;
+    let i = (p % quarter_head) * 2u;
+    let f0 = 1.0 / pow(rope_cfg.freq_base, f32(2u * i) / f32(rope_cfg.head_dim));
+    let f1 = 1.0 / pow(rope_cfg.freq_base, f32(2u * (i + 1u)) / f32(rope_cfg.head_dim));
+    let a0 = f32(rope_pos.pos) * f0;
+    let a1 = f32(rope_pos.pos) * f1;
+    let c0 = cos(a0); let s0 = sin(a0);
+    let c1 = cos(a1); let s1 = sin(a1);
 
     let idx0 = head_idx * rope_cfg.head_dim + i;
     let idx1 = idx0 + half_head;
-    let q0 = rope_q[idx0];
-    let q1 = rope_q[idx1];
-    rope_q[idx0] = q0 * c - q1 * s;
-    rope_q[idx1] = q0 * s + q1 * c;
+    let q0a = rope_q[idx0];      let q1a = rope_q[idx1];
+    let q0b = rope_q[idx0 + 1u]; let q1b = rope_q[idx1 + 1u];
+    rope_q[idx0] = q0a * c0 - q1a * s0;
+    rope_q[idx1] = q0a * s0 + q1a * c0;
+    rope_q[idx0 + 1u] = q0b * c1 - q1b * s1;
+    rope_q[idx1 + 1u] = q0b * s1 + q1b * c1;
 
-    let total_kv_pairs = rope_cfg.n_kv_heads * half_head;
-    if (p < total_kv_pairs) {
-        let k0 = rope_k[idx0];
-        let k1 = rope_k[idx1];
-        let cache_base = rope_pos.pos * rope_cfg.kv_dim;
-        rope_k_cache[cache_base + idx0] = k0 * c - k1 * s;
-        rope_k_cache[cache_base + idx1] = k0 * s + k1 * c;
-        rope_v_cache[cache_base + idx0] = rope_v[idx0];
-        rope_v_cache[cache_base + idx1] = rope_v[idx1];
+    let total_kv_quads = rope_cfg.n_kv_heads * quarter_head;
+    if (p < total_kv_quads) {
+        let k0a = rope_k[idx0];      let k1a = rope_k[idx1];
+        let k0b = rope_k[idx0 + 1u]; let k1b = rope_k[idx1 + 1u];
+        let cache_base = rope_pos.pos * (rope_cfg.kv_dim >> 1u);
+        rope_k_cache[cache_base + (idx0 >> 1u)] = pack2x16float(vec2<f32>(k0a * c0 - k1a * s0, k0b * c1 - k1b * s1));
+        rope_k_cache[cache_base + (idx1 >> 1u)] = pack2x16float(vec2<f32>(k0a * s0 + k1a * c0, k0b * s1 + k1b * c1));
+        rope_v_cache[cache_base + (idx0 >> 1u)] = pack2x16float(vec2<f32>(rope_v[idx0], rope_v[idx0 + 1u]));
+        rope_v_cache[cache_base + (idx1 >> 1u)] = pack2x16float(vec2<f32>(rope_v[idx1], rope_v[idx1 + 1u]));
     }
 }
 
@@ -1029,11 +1039,9 @@ fn rope_batch_and_kv_write(
         let kv_in_idx = t * rope_cfg.kv_dim + p * 2u;
         let k0 = rope_k[kv_in_idx];
         let k1 = rope_k[kv_in_idx + 1u];
-        let cache_idx = pos * rope_cfg.kv_dim + p * 2u;
-        rope_k_cache[cache_idx] = k0 * c - k1 * s;
-        rope_k_cache[cache_idx + 1u] = k0 * s + k1 * c;
-        rope_v_cache[cache_idx] = rope_v[kv_in_idx];
-        rope_v_cache[cache_idx + 1u] = rope_v[kv_in_idx + 1u];
+        let cache_u32 = pos_kv_u32_idx(pos, rope_cfg.kv_dim, p);
+        rope_k_cache[cache_u32] = pack2x16float(vec2<f32>(k0 * c - k1 * s, k0 * s + k1 * c));
+        rope_v_cache[cache_u32] = pack2x16float(vec2<f32>(rope_v[kv_in_idx], rope_v[kv_in_idx + 1u]));
     }
 }
 
@@ -1044,38 +1052,44 @@ fn rope_neox_batch_and_kv_write(
 ) {
     let p = wid.x * 256u + lid_v.x;
     let t = wid.y;
-    let half_head = rope_cfg.head_dim / 2u;
-    let total_q_pairs = rope_cfg.n_heads * half_head;
-    if (p >= total_q_pairs) {
+    let half_head = rope_cfg.head_dim >> 1u;
+    let quarter_head = rope_cfg.head_dim >> 2u;
+    let total_q_quads = rope_cfg.n_heads * quarter_head;
+    if (p >= total_q_quads) {
         return;
     }
 
     let pos = rope_pos.pos + t;
-    let head_idx = p / half_head;
-    let i = p % half_head;
-    let freq = 1.0 / pow(rope_cfg.freq_base, f32(2u * i) / f32(rope_cfg.head_dim));
-    let angle = f32(pos) * freq;
-    let c = cos(angle);
-    let s = sin(angle);
+    let head_idx = p / quarter_head;
+    let i = (p % quarter_head) * 2u;
+    let f0 = 1.0 / pow(rope_cfg.freq_base, f32(2u * i) / f32(rope_cfg.head_dim));
+    let f1 = 1.0 / pow(rope_cfg.freq_base, f32(2u * (i + 1u)) / f32(rope_cfg.head_dim));
+    let a0 = f32(pos) * f0;
+    let a1 = f32(pos) * f1;
+    let c0 = cos(a0); let s0 = sin(a0);
+    let c1 = cos(a1); let s1 = sin(a1);
 
     let q_dim = rope_cfg.n_heads * rope_cfg.head_dim;
     let idx0 = head_idx * rope_cfg.head_dim + i;
     let idx1 = idx0 + half_head;
-    let q0 = rope_q[t * q_dim + idx0];
-    let q1 = rope_q[t * q_dim + idx1];
-    rope_q[t * q_dim + idx0] = q0 * c - q1 * s;
-    rope_q[t * q_dim + idx1] = q0 * s + q1 * c;
+    let qb = t * q_dim;
+    let q0a = rope_q[qb + idx0];      let q1a = rope_q[qb + idx1];
+    let q0b = rope_q[qb + idx0 + 1u]; let q1b = rope_q[qb + idx1 + 1u];
+    rope_q[qb + idx0] = q0a * c0 - q1a * s0;
+    rope_q[qb + idx1] = q0a * s0 + q1a * c0;
+    rope_q[qb + idx0 + 1u] = q0b * c1 - q1b * s1;
+    rope_q[qb + idx1 + 1u] = q0b * s1 + q1b * c1;
 
-    let total_kv_pairs = rope_cfg.n_kv_heads * half_head;
-    if (p < total_kv_pairs) {
+    let total_kv_quads = rope_cfg.n_kv_heads * quarter_head;
+    if (p < total_kv_quads) {
         let kv_base = t * rope_cfg.kv_dim;
-        let k0 = rope_k[kv_base + idx0];
-        let k1 = rope_k[kv_base + idx1];
-        let cache_base = pos * rope_cfg.kv_dim;
-        rope_k_cache[cache_base + idx0] = k0 * c - k1 * s;
-        rope_k_cache[cache_base + idx1] = k0 * s + k1 * c;
-        rope_v_cache[cache_base + idx0] = rope_v[kv_base + idx0];
-        rope_v_cache[cache_base + idx1] = rope_v[kv_base + idx1];
+        let k0a = rope_k[kv_base + idx0];      let k1a = rope_k[kv_base + idx1];
+        let k0b = rope_k[kv_base + idx0 + 1u]; let k1b = rope_k[kv_base + idx1 + 1u];
+        let cache_base = pos * (rope_cfg.kv_dim >> 1u);
+        rope_k_cache[cache_base + (idx0 >> 1u)] = pack2x16float(vec2<f32>(k0a * c0 - k1a * s0, k0b * c1 - k1b * s1));
+        rope_k_cache[cache_base + (idx1 >> 1u)] = pack2x16float(vec2<f32>(k0a * s0 + k1a * c0, k0b * s1 + k1b * c1));
+        rope_v_cache[cache_base + (idx0 >> 1u)] = pack2x16float(vec2<f32>(rope_v[kv_base + idx0], rope_v[kv_base + idx0 + 1u]));
+        rope_v_cache[cache_base + (idx1 >> 1u)] = pack2x16float(vec2<f32>(rope_v[kv_base + idx1], rope_v[kv_base + idx1 + 1u]));
     }
 }
 
@@ -1091,7 +1105,8 @@ fn gqa_attention_batch(
     let tok_t = wid.y;
     let lid = lid_v.x;
     let head_dim = attn_cfg.head_dim;
-    let kv_dim = attn_cfg.kv_dim;
+    let half_d = head_dim >> 1u;
+    let kv_half = attn_cfg.kv_dim >> 1u;
     let q_dim = attn_cfg.n_heads * head_dim;
     let kv_head = h / attn_cfg.kv_mul;
     let seq_len = attn_pos.pos + tok_t + 1u;
@@ -1103,12 +1118,13 @@ fn gqa_attention_batch(
     workgroupBarrier();
 
     var local_max: f32 = -3.402823e+38;
-    let kv_head_off = kv_head * head_dim;
+    let kv_head_half = kv_head * half_d;
     for (var t = lid; t < seq_len; t += 64u) {
-        let k_base = t * kv_dim + kv_head_off;
+        let k_base = t * kv_half + kv_head_half;
         var score: f32 = 0.0;
-        for (var d = 0u; d < head_dim; d += 1u) {
-            score += s_q[d] * attn_k_cache[k_base + d];
+        for (var d = 0u; d < half_d; d += 1u) {
+            let kv = unpack2x16float(attn_k_cache[k_base + d]);
+            score += s_q[d * 2u] * kv.x + s_q[d * 2u + 1u] * kv.y;
         }
         score *= attn_cfg.inv_sqrt_d;
         s_att[t] = score;
@@ -1156,12 +1172,13 @@ fn gqa_attention_batch(
     }
     workgroupBarrier();
 
-    for (var d = lid; d < head_dim; d += 64u) {
-        var acc: f32 = 0.0;
+    for (var d = lid; d < half_d; d += 64u) {
+        var acc = vec2<f32>(0.0, 0.0);
         for (var t = 0u; t < seq_len; t += 1u) {
-            acc += s_att[t] * attn_v_cache[t * kv_dim + kv_head_off + d];
+            acc += s_att[t] * unpack2x16float(attn_v_cache[t * kv_half + kv_head_half + d]);
         }
-        attn_out[q_base + d] = acc;
+        attn_out[q_base + d * 2u] = acc.x;
+        attn_out[q_base + d * 2u + 1u] = acc.y;
     }
 }
 

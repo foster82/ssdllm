@@ -29,6 +29,9 @@ use std::path::Path;
 use std::time::Instant;
 use wgpu::util::DeviceExt;
 
+/// Max prompt tokens processed together per layer during expert-grouped MoE prefill.
+pub const MAX_MOE_PREFILL: usize = 16;
+
 struct GpuMoeLayer {
     bg_attn_norm: wgpu::BindGroup,
     bg_wq: wgpu::BindGroup,
@@ -116,10 +119,15 @@ pub struct GpuMoeEngine {
     pipe_slot_gu_q4_0: wgpu::ComputePipeline,
 
     buf_x: wgpu::Buffer,
+    buf_xb: wgpu::Buffer,
+    buf_xb2: wgpu::Buffer,
+    buf_prefill_x: wgpu::Buffer,
+    buf_prefill_xb: wgpu::Buffer,
     u_pos: wgpu::Buffer,
     buf_router_out: wgpu::Buffer,
     buf_logits: Option<wgpu::Buffer>,
     stage_router: wgpu::Buffer,
+    stage_prefill_router: wgpu::Buffer,
     stage_x: wgpu::Buffer,
     stage_logits: Option<wgpu::Buffer>,
 
@@ -266,6 +274,8 @@ impl GpuMoeEngine {
         let buf_x = make_f32_buf("x", dim);
         let buf_xb = make_f32_buf("xb", dim);
         let buf_xb2 = make_f32_buf("xb2", dim);
+        let buf_prefill_x = make_f32_buf("prefill_x", MAX_MOE_PREFILL * dim);
+        let buf_prefill_xb = make_f32_buf("prefill_xb", MAX_MOE_PREFILL * dim);
         let buf_topk_ids = make_f32_buf("topk_ids", n_experts_used.max(4));
         let buf_topk_weights = make_f32_buf("topk_weights", n_experts_used.max(4));
         let buf_attn_out = make_f32_buf("attn_out", q_dim);
@@ -282,6 +292,12 @@ impl GpuMoeEngine {
         let stage_router = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("stage_router"),
             size: (n_experts * 4) as u64,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let stage_prefill_router = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("stage_prefill_router"),
+            size: (MAX_MOE_PREFILL * n_experts * 4) as u64,
             usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -396,13 +412,12 @@ impl GpuMoeEngine {
         // 2. Upload all 16 layers' Attention + QK-Norm + Router + KV Cache into VRAM.
         let mut fixed_vram_bytes = 0usize;
         let mut layers = Vec::with_capacity(cfg.n_layers);
-        // Size GPU KV cache safely to fit within ~220 MB VRAM (e.g. 1024 tokens for Qwen3-30B,
-        // 512 tokens for OLMoE) and expose `max_kv_seq` so chat/serve never overflow it!
-        let bytes_per_pos = cfg.n_layers * kv_dim * 4 * 2;
+        // Packed f16 GPU KV cache (2 bytes/elem -> 2x longer context in same VRAM!)
+        let bytes_per_pos = cfg.n_layers * kv_dim * 2 * 2;
         let max_kv_seq = (220 * 1024 * 1024 / bytes_per_pos.max(1))
             .clamp(256, cfg.max_seq_len)
-            .min(2048);
-        let kv_elems = max_kv_seq * kv_dim;
+            .min(3072);
+        let kv_u32s = (max_kv_seq * kv_dim) / 2;
 
         for l in 0..cfg.n_layers {
             let norms = &model.layer_norms[l];
@@ -442,9 +457,9 @@ impl GpuMoeEngine {
                 }
             });
 
-            let b_k_cache = make_f32_buf("moe_k_cache", kv_elems);
-            let b_v_cache = make_f32_buf("moe_v_cache", kv_elems);
-            fixed_vram_bytes += kv_elems * 4 * 2;
+            let b_k_cache = make_f32_buf("moe_k_cache_f16", kv_u32s);
+            let b_v_cache = make_f32_buf("moe_v_cache_f16", kv_u32s);
+            fixed_vram_bytes += kv_u32s * 4 * 2;
 
             let bg_rope_kv = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: None,
@@ -794,10 +809,15 @@ impl GpuMoeEngine {
             pipe_moe_down_q4_1,
             pipe_slot_gu_q4_0,
             buf_x,
+            buf_xb,
+            buf_xb2,
+            buf_prefill_x,
+            buf_prefill_xb,
             u_pos,
             buf_router_out,
             buf_logits,
             stage_router,
+            stage_prefill_router,
             stage_x,
             stage_logits,
             bg_add_xb2,
@@ -831,6 +851,263 @@ impl GpuMoeEngine {
             gate_dtype,
             up_dtype,
         })
+    }
+
+    /// Layer-by-Layer Expert-Grouped MoE Prefill for 3-Tier Dynamic Models (Qwen3-30B-A3B!).
+    ///
+    /// Processes `batch_size` (up to `MAX_MOE_PREFILL = 16`) prompt tokens **layer by layer**:
+    /// 1. Runs Attention + KV write + Router for all `batch_size` tokens at Layer `l`
+    ///    with ONE single GPU->CPU router readback per layer (instead of `B` readbacks!).
+    /// 2. Groups all `(token, weight)` pairs by unique `expert_id` at Layer `l`.
+    /// 3. Loads each unique expert **AT MOST ONCE** (queuing all NVMe misses in ONE burst
+    ///    while GPU crunches all VRAM/RAM hits!) and applies it to EVERY prompt token in the
+    ///    batch that selected it — eliminating cross-layer VRAM thrashing and cutting prefill
+    ///    NVMe/PCIe traffic by 2-3x!
+    pub fn prefill_batch_dynamic(
+        &mut self,
+        x_batch: &[f32],
+        start_pos: usize,
+        batch_size: usize,
+        stats: &mut MoeStats,
+    ) {
+        debug_assert!(batch_size >= 1 && batch_size <= MAX_MOE_PREFILL);
+        debug_assert_eq!(x_batch.len(), batch_size * self.dim);
+
+        let dim_bytes = (self.dim * 4) as u64;
+        let router_bytes = (self.n_experts * 4) as u64;
+        let dim_groups = ((self.dim + 255) / 256) as u32;
+        let hid_groups = ((self.hidden_dim + 255) / 256) as u32;
+        let rope_groups = (((self.q_dim / 2) + 255) / 256) as u32;
+
+        // Upload all `batch_size` token embeddings into `buf_prefill_x[0..batch_size]`
+        self.queue.write_buffer(&self.buf_prefill_x, 0, f32_as_bytes(x_batch));
+        let mut all_router_logits = vec![0.0f32; batch_size * self.n_experts];
+
+        for l in 0..self.layers.len() {
+            // --- Step A: Run Attention + KV Cache Write + Router for all B tokens at Layer `l` ---
+            for t in 0..batch_size {
+                let tok_off = (t as u64) * dim_bytes;
+                let r_off = (t as u64) * router_bytes;
+                self.queue.write_buffer(
+                    &self.u_pos,
+                    0,
+                    u32_as_bytes(&[(start_pos + t) as u32, 0, 0, 0]),
+                );
+
+                let mut enc = self.device.create_command_encoder(&Default::default());
+                enc.copy_buffer_to_buffer(&self.buf_prefill_x, tok_off, &self.buf_x, 0, dim_bytes);
+                {
+                    let layer = &self.layers[l];
+                    let mut pass = enc.begin_compute_pass(&Default::default());
+                    pass.set_pipeline(&self.pipe_rmsnorm);
+                    pass.set_bind_group(0, &layer.bg_attn_norm, &[]);
+                    pass.dispatch_workgroups(1, 1, 1);
+
+                    pass.set_pipeline(&self.pipe_q4_0);
+                    pass.set_bind_group(0, &layer.bg_wq, &[]);
+                    pass.dispatch_workgroups(self.q_dim as u32, 1, 1);
+
+                    if layer.wk_dtype == GgmlType::Q8_0 {
+                        pass.set_pipeline(&self.pipe_q8_0);
+                    } else {
+                        pass.set_pipeline(&self.pipe_q4_0);
+                    }
+                    pass.set_bind_group(0, &layer.bg_wk, &[]);
+                    pass.dispatch_workgroups(self.kv_dim as u32, 1, 1);
+
+                    pass.set_pipeline(&self.pipe_q4_0);
+                    pass.set_bind_group(0, &layer.bg_wv, &[]);
+                    pass.dispatch_workgroups(self.kv_dim as u32, 1, 1);
+
+                    if let Some(ref bq) = layer.bg_q_norm {
+                        if layer.qk_norm_per_head {
+                            pass.set_pipeline(&self.pipe_rmsnorm_per_head);
+                            pass.set_bind_group(0, bq, &[]);
+                            pass.dispatch_workgroups(self.n_heads as u32, 1, 1);
+                        } else {
+                            pass.set_pipeline(&self.pipe_rmsnorm);
+                            pass.set_bind_group(0, bq, &[]);
+                            pass.dispatch_workgroups(1, 1, 1);
+                        }
+                    }
+                    if let Some(ref bk) = layer.bg_k_norm {
+                        if layer.qk_norm_per_head {
+                            pass.set_pipeline(&self.pipe_rmsnorm_per_head);
+                            pass.set_bind_group(0, bk, &[]);
+                            pass.dispatch_workgroups(self.n_kv_heads as u32, 1, 1);
+                        } else {
+                            pass.set_pipeline(&self.pipe_rmsnorm);
+                            pass.set_bind_group(0, bk, &[]);
+                            pass.dispatch_workgroups(1, 1, 1);
+                        }
+                    }
+
+                    pass.set_pipeline(&self.pipe_rope_neox);
+                    pass.set_bind_group(0, &layer.bg_rope_kv, &[]);
+                    pass.dispatch_workgroups(rope_groups, 1, 1);
+
+                    pass.set_pipeline(&self.pipe_gqa_attn);
+                    pass.set_bind_group(0, &layer.bg_gqa_attn, &[]);
+                    pass.dispatch_workgroups(self.n_heads as u32, 1, 1);
+
+                    pass.set_pipeline(&self.pipe_q4_0);
+                    pass.set_bind_group(0, &layer.bg_wo, &[]);
+                    pass.dispatch_workgroups(self.dim as u32, 1, 1);
+
+                    pass.set_pipeline(&self.pipe_vec_add);
+                    pass.set_bind_group(0, &self.bg_add_xb2, &[]);
+                    pass.dispatch_workgroups(dim_groups, 1, 1);
+
+                    pass.set_pipeline(&self.pipe_rmsnorm);
+                    pass.set_bind_group(0, &layer.bg_ffn_norm, &[]);
+                    pass.dispatch_workgroups(1, 1, 1);
+
+                    pass.set_pipeline(&self.pipe_f32);
+                    pass.set_bind_group(0, &layer.bg_router, &[]);
+                    pass.dispatch_workgroups(self.n_experts as u32, 1, 1);
+                }
+                // Save post-attn residual `x[t]`, normalized FFN input `xb[t]`, and router logits!
+                enc.copy_buffer_to_buffer(&self.buf_x, 0, &self.buf_prefill_x, tok_off, dim_bytes);
+                enc.copy_buffer_to_buffer(&self.buf_xb, 0, &self.buf_prefill_xb, tok_off, dim_bytes);
+                enc.copy_buffer_to_buffer(&self.buf_router_out, 0, &self.stage_prefill_router, r_off, router_bytes);
+                self.queue.submit(Some(enc.finish()));
+            }
+
+            // ONE single GPU->CPU readback for ALL `batch_size` tokens' router logits!
+            readback_staging(&self.device, &self.stage_prefill_router, |bytes| {
+                let src = bytes_as_f32(bytes);
+                all_router_logits.copy_from_slice(&src[..batch_size * self.n_experts]);
+            });
+
+            // --- Step B: Group all (token_idx, weight) pairs by unique expert_id at Layer `l` ---
+            let mut grouped: HashMap<usize, Vec<(usize, f32)>> = HashMap::new();
+            for t in 0..batch_size {
+                let r_slice = &mut all_router_logits[t * self.n_experts..(t + 1) * self.n_experts];
+                let mut top_k = select_top_k_experts(r_slice, self.n_experts_used);
+                if self.normalize_expert_weights {
+                    let wsum: f32 = top_k.iter().map(|&(_, w)| w).sum();
+                    if wsum > 0.0 {
+                        for item in &mut top_k {
+                            item.1 /= wsum;
+                        }
+                    }
+                }
+                for (exp_id, weight) in top_k {
+                    grouped.entry(exp_id).or_default().push((t, weight));
+                }
+            }
+
+            // --- Step C: Partition unique experts into Tier 1 VRAM, Tier 2 RAM, Tier 3 NVMe ---
+            let mut vram_hits: Vec<(usize, Vec<(usize, f32)>)> = Vec::new();
+            let mut ram_hits: Vec<(ExpertKey, Vec<(usize, f32)>)> = Vec::new();
+            let mut nvme_map: HashMap<ExpertKey, Vec<(usize, f32)>> = HashMap::new();
+
+            for (exp_id, tok_list) in grouped {
+                let key = ExpertKey { layer: l, expert: exp_id };
+                let fidx = l * self.n_experts + exp_id;
+                self.freq[fidx] = self.freq[fidx].saturating_add(tok_list.len() as u32);
+
+                if let Some(&slot_idx) = self.key_to_slot.get(&key) {
+                    self.tick += 1;
+                    self.slots[slot_idx].last_used = self.tick;
+                    stats.total_expert_lookups += tok_list.len() as u64;
+                    stats.cache_hits += tok_list.len() as u64;
+                    stats.bytes_saved_by_cache += (self.nvme_loader.expert_bytes * tok_list.len()) as u64;
+                    vram_hits.push((slot_idx, tok_list));
+                } else if self.ram_cache.contains_key(&key) {
+                    ram_hits.push((key, tok_list));
+                } else {
+                    // Queue ALL cold experts for Layer `l` to the background NVMe thread in ONE burst!
+                    if let Some(ref pl) = self.packed_loader {
+                        pl.enqueue(key, 1.0);
+                    } else {
+                        self.nvme_loader.enqueue_miss(key, 1.0);
+                    }
+                    nvme_map.insert(key, tok_list);
+                }
+            }
+            let n_nvme_misses = nvme_map.len();
+
+            // Helper: apply one ready VRAM expert slot to ALL prompt tokens that selected it!
+            let apply_slot_to_tokens = |engine: &GpuMoeEngine, slot_idx: usize, tok_list: &[(usize, f32)]| {
+                for &(t, weight) in tok_list {
+                    let tok_off = (t as u64) * dim_bytes;
+                    engine.queue.write_buffer(
+                        &engine.u_scales[0],
+                        0,
+                        u32_as_bytes(&[engine.dim as u32, weight.to_bits(), 0u32, 0u32]),
+                    );
+                    let mut enc = engine.device.create_command_encoder(&Default::default());
+                    enc.copy_buffer_to_buffer(&engine.buf_prefill_xb, tok_off, &engine.buf_xb, 0, dim_bytes);
+                    enc.copy_buffer_to_buffer(&engine.buf_prefill_x, tok_off, &engine.buf_xb2, 0, dim_bytes);
+                    {
+                        let mut pass = enc.begin_compute_pass(&Default::default());
+                        engine.encode_expert_pass(&mut pass, slot_idx, 0, hid_groups, dim_groups);
+                    }
+                    enc.copy_buffer_to_buffer(&engine.buf_xb2, 0, &engine.buf_prefill_x, tok_off, dim_bytes);
+                    engine.queue.submit(Some(enc.finish()));
+                }
+            };
+
+            // 1. Run ALL Tier 1 VRAM hits immediately (overlapping with background NVMe reads!)
+            for (slot_idx, tok_list) in &vram_hits {
+                apply_slot_to_tokens(self, *slot_idx, tok_list);
+            }
+
+            // 2. Promote Tier 2 RAM hits -> VRAM and apply to ALL their tokens!
+            for (key, tok_list) in ram_hits {
+                let t_up = Instant::now();
+                let slot_idx = self.alloc_vram_slot(key, stats);
+                self.tick += 1;
+                if let Some(re) = self.ram_cache.get_mut(&key) {
+                    re.last_used = self.tick;
+                    self.slots[slot_idx].down_dtype = re.down_dtype;
+                    self.queue.write_buffer(&self.slots[slot_idx].buf_gate, 0, u32_as_bytes(&re.gate));
+                    self.queue.write_buffer(&self.slots[slot_idx].buf_up, 0, u32_as_bytes(&re.up));
+                    self.queue.write_buffer(&self.slots[slot_idx].buf_down, 0, u32_as_bytes(&re.down));
+                }
+                stats.total_expert_lookups += tok_list.len() as u64;
+                stats.ram_cache_hits += tok_list.len() as u64;
+                stats.bytes_saved_by_cache += (self.nvme_loader.expert_bytes * tok_list.len()) as u64;
+                stats.total_expert_compute_secs += t_up.elapsed().as_secs_f64();
+                apply_slot_to_tokens(self, slot_idx, &tok_list);
+            }
+
+            // 3. Receive each Tier 3 NVMe miss ONCE and apply to ALL tokens that selected it!
+            for _ in 0..n_nvme_misses {
+                let (key, slot_idx) = if let Some(ref pl) = self.packed_loader {
+                    let (msg, wait_secs) = pl.recv();
+                    stats.total_expert_lookups += 1;
+                    stats.cache_misses += 1;
+                    stats.bytes_read_from_ssd += msg.bytes_read as u64;
+                    stats.total_ssd_io_secs += msg.io_secs;
+                    stats.total_cpu_wait_secs += wait_secs;
+
+                    let t_up = Instant::now();
+                    let sidx = self.alloc_vram_slot(msg.key, stats);
+                    self.upload_soa_and_cache_in_ram(
+                        msg.key,
+                        sidx,
+                        msg.gate,
+                        msg.up,
+                        msg.down,
+                        msg.down_dtype,
+                    );
+                    stats.total_expert_compute_secs += t_up.elapsed().as_secs_f64();
+                    (msg.key, sidx)
+                } else {
+                    let (key, _w, exp) = self.nvme_loader.recv_miss(stats);
+                    let t_up = Instant::now();
+                    let sidx = self.alloc_vram_slot(key, stats);
+                    self.upload_and_cache_in_ram(key, sidx, &exp);
+                    stats.total_expert_compute_secs += t_up.elapsed().as_secs_f64();
+                    (key, sidx)
+                };
+                if let Some(tok_list) = nvme_map.remove(&key) {
+                    apply_slot_to_tokens(self, slot_idx, &tok_list);
+                }
+            }
+        }
     }
 
     /// Runs ALL 16 MoE layers (and the GPU `Q6_K` output head if resident!)

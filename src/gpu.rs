@@ -373,12 +373,12 @@ impl GpuEngine {
             Ok(QuantBinding { bg, bg_batch, w_buf, u_mv, pipe })
         };
 
-        // Keep GPU KV cache safely under ~256 MB VRAM
-        let bytes_per_pos = n_gpu_layers.max(1) * kv_dim * 4 * 2;
+        // Packed f16 GPU KV cache (2 bytes/elem -> 2x longer context in same VRAM!)
+        let bytes_per_pos = n_gpu_layers.max(1) * kv_dim * 2 * 2;
         let max_kv_seq = (256 * 1024 * 1024 / bytes_per_pos.max(1))
             .clamp(512, cfg.max_seq_len)
-            .min(2048);
-        let kv_cache_elems = max_kv_seq * kv_dim;
+            .min(3072);
+        let kv_cache_u32s = (max_kv_seq * kv_dim) / 2;
 
         let mut layers = Vec::with_capacity(n_gpu_layers);
         for l in 0..n_gpu_layers {
@@ -412,9 +412,9 @@ impl GpuEngine {
             };
             let w_down = bind_matrix(wd_b, wd_t, hidden_dim, dim, &buf_hb, &buf_xb, &mut vram_bytes)?;
 
-            let b_k_cache = make_f32_buf("k_cache", kv_cache_elems);
-            let b_v_cache = make_f32_buf("v_cache", kv_cache_elems);
-            vram_bytes += kv_cache_elems * 4 * 2;
+            let b_k_cache = make_f32_buf("k_cache_f16", kv_cache_u32s);
+            let b_v_cache = make_f32_buf("v_cache_f16", kv_cache_u32s);
+            vram_bytes += kv_cache_u32s * 4 * 2;
 
             let bg_rope_kv = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: None,

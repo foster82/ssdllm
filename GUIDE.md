@@ -382,3 +382,22 @@ In v0.4.0 we attacked the three remaining GPU hardware bottlenecks — **quantiz
   - Decode jumped to **`6.67 tok/s`** (**+48%** over v0.3's `4.50 tok/s`!)
   - **Tier 1 VRAM Hit Rate:** **`71.4%`** (`984` hot experts in VRAM) | **Total 3-Tier Hit Rate:** **`97.1%`** (`99.58 GB` of SSD reads saved!)
   - **Zero CPU repacking:** Expert compute dropped to `3.59 s` across 97 tokens (`27 tok/s` pure GPU+PCIe ceiling once warm!).
+
+---
+
+## Milestone 10 (v0.6.0) — Packed `f16` GPU KV Cache (2× Context) & Expert-Grouped MoE Prefill
+
+### 1. Packed `f16` GPU KV Cache (`pack2x16float` / `unpack2x16float`)
+- **How it works:** Instead of storing K & V vectors in VRAM as `f32` (4 bytes/elem), all 4 RoPE shaders (`rope_and_kv_write`, `rope_neox_and_kv_write`, and their `_batch` variants) pack pairs of `f16` values into `u32` words via `pack2x16float`, and `gqa_attention` / `gqa_attention_batch` unpack them on the fly via `unpack2x16float`.
+- **Wins:**
+  - **2× longer GPU context window** in the exact same VRAM budget (`OLMoE`: `840 -> 1,720` tokens; `Qwen3-30B`: `1,120 -> 2,240` tokens; Dense 3B models: up to `3,072` tokens!).
+  - **2× less KV cache bandwidth** during attention (`Qwen2.5-3B` hit a new record **`50.93 tok/s`**, **+11.4% faster than Ollama**!).
+  - **More VRAM for hot experts:** `Qwen3-30B-A3B` expanded to **`1,053` Tier 1 VRAM expert slots** (up from `890` in v0.3!).
+
+### 2. Layer-by-Layer Expert-Grouped MoE Prefill (`prefill_batch_dynamic`)
+- **The Problem:** Prefilling a 30B MoE prompt 1 token at a time forces 15 separate trips through all 48 layers, evicting and re-uploading experts across layers and doing 15 GPU→CPU router syncs per layer.
+- **The Fix:** `GpuMoeEngine::prefill_batch_dynamic` processes up to `16` prompt tokens **layer by layer**:
+  1. Runs Attention + KV cache write + Router for all `B` tokens at Layer `l` with **1 single GPU→CPU router readback per layer**.
+  2. Groups all `(token, weight)` pairs by unique `expert_id` and queues all NVMe misses for Layer `l` in **one burst** while GPU crunches VRAM/RAM hits.
+  3. Applies each loaded expert to **every prompt token in the batch** that selected it before moving to Layer `l + 1`.
+- **Result:** Cut cold 15-token `Qwen3-30B-A3B` `.ssdexp` prefill from **`16.08 s -> 12.83 s` (+25.3% faster)**, lifted Direct NVMe throughput to **`0.65 GB/s`** (93% of our M.2 slot's hardware ceiling), and wired batched prefill into `chat` as well as `run`!

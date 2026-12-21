@@ -416,7 +416,8 @@ fn main() {
                             need_logits: bool,
                             state: &mut RunState,
                             dstats: &mut StreamStats,
-                            mstats: &mut MoeStats| {
+                            mstats: &mut MoeStats,
+                            gpu_moe: &mut Option<GpuMoeEngine>| {
         if cfg.is_moe() {
             if let Some(ref mut gm) = gpu_moe {
                 model.embed_token_only(token, state);
@@ -478,7 +479,7 @@ fn main() {
 
                     for pos in 0..total {
                         let need_logits = pos + 1 >= ptoks.len();
-                        step_forward(token, pos, need_logits, &mut state, &mut dstats, &mut mstats);
+                        step_forward(token, pos, need_logits, &mut state, &mut dstats, &mut mstats, &mut gpu_moe);
                         let next_tok = if pos + 1 < ptoks.len() {
                             ptoks[pos + 1]
                         } else {
@@ -545,9 +546,48 @@ fn main() {
                     pos = 0;
                 }
 
-                // Prefill this turn's prompt tokens into the live KV cache
-                for &t in &turn_tokens[..turn_tokens.len().saturating_sub(1)] {
-                    step_forward(t, pos, false, &mut state, &mut dstats, &mut mstats);
+                // Prefill this turn's prompt tokens into the live KV cache (batched when possible!)
+                let n_turn_prefill = turn_tokens.len().saturating_sub(1);
+                let mut t_idx = 0usize;
+                if !cfg.is_moe()
+                    && n_turn_prefill >= 2
+                    && gpu.as_ref().map(|g| g.n_gpu_layers == cfg.n_layers).unwrap_or(false)
+                {
+                    let g = gpu.as_ref().unwrap();
+                    let mut batch_buf = Vec::with_capacity(MAX_PREFILL_BATCH * cfg.dim);
+                    while t_idx < n_turn_prefill {
+                        let bs = (n_turn_prefill - t_idx).min(MAX_PREFILL_BATCH);
+                        batch_buf.clear();
+                        for k in 0..bs {
+                            model.embed_token_only(turn_tokens[t_idx + k], &mut state);
+                            batch_buf.extend_from_slice(&state.x);
+                        }
+                        g.prefill_batch(&batch_buf, pos, bs);
+                        prev_tok = Some(turn_tokens[t_idx + bs - 1]);
+                        pos += bs;
+                        t_idx += bs;
+                    }
+                } else if cfg.is_moe() && n_turn_prefill >= 2 {
+                    if let Some(ref mut gm) = gpu_moe {
+                        if !gm.is_static_full_vram {
+                            let mut batch_buf = Vec::with_capacity(gpu_moe::MAX_MOE_PREFILL * cfg.dim);
+                            while t_idx < n_turn_prefill {
+                                let bs = (n_turn_prefill - t_idx).min(gpu_moe::MAX_MOE_PREFILL);
+                                batch_buf.clear();
+                                for k in 0..bs {
+                                    model.embed_token_only(turn_tokens[t_idx + k], &mut state);
+                                    batch_buf.extend_from_slice(&state.x);
+                                }
+                                gm.prefill_batch_dynamic(&batch_buf, pos, bs, &mut mstats);
+                                prev_tok = Some(turn_tokens[t_idx + bs - 1]);
+                                pos += bs;
+                                t_idx += bs;
+                            }
+                        }
+                    }
+                }
+                for &t in &turn_tokens[t_idx..n_turn_prefill] {
+                    step_forward(t, pos, false, &mut state, &mut dstats, &mut mstats, &mut gpu_moe);
                     prev_tok = Some(t);
                     pos += 1;
                 }
@@ -563,7 +603,7 @@ fn main() {
                     if pos >= effective_max_seq {
                         break;
                     }
-                    step_forward(cur_tok, pos, true, &mut state, &mut dstats, &mut mstats);
+                    step_forward(cur_tok, pos, true, &mut state, &mut dstats, &mut mstats, &mut gpu_moe);
                     pos += 1;
                     let next_tok = if temp <= 0.0 {
                         sample_argmax(&state.logits)
@@ -613,7 +653,7 @@ fn main() {
             let prefill_t0 = Instant::now();
             let total_steps = (prompt_tokens.len() + steps).min(effective_max_seq);
 
-            // Fast Batched GPU Prefill (up to 8 prompt tokens per weight read!)
+            // Fast Batched GPU Prefill (Dense: up to 8 tokens/weight-read; 3-Tier MoE: expert-grouped!)
             let mut start_pos = 0usize;
             let n_prefill_batchable = prompt_tokens.len().saturating_sub(1);
             if !cfg.is_moe()
@@ -637,6 +677,24 @@ fn main() {
                     start_pos += bs;
                 }
                 token = prompt_tokens[start_pos];
+            } else if cfg.is_moe() && n_prefill_batchable >= 2 {
+                if let Some(ref mut gm) = gpu_moe {
+                    if !gm.is_static_full_vram {
+                        let mut batch_buf = Vec::with_capacity(gpu_moe::MAX_MOE_PREFILL * cfg.dim);
+                        while start_pos < n_prefill_batchable {
+                            let bs = (n_prefill_batchable - start_pos).min(gpu_moe::MAX_MOE_PREFILL);
+                            batch_buf.clear();
+                            for k in 0..bs {
+                                model.embed_token_only(prompt_tokens[start_pos + k], &mut state);
+                                batch_buf.extend_from_slice(&state.x);
+                            }
+                            gm.prefill_batch_dynamic(&batch_buf, start_pos, bs, &mut prefill_moe_stats);
+                            prev_token = Some(prompt_tokens[start_pos + bs - 1]);
+                            start_pos += bs;
+                        }
+                        token = prompt_tokens[start_pos];
+                    }
+                }
             }
 
             for pos in start_pos..total_steps {
@@ -646,7 +704,7 @@ fn main() {
                 } else {
                     (&mut prefill_stats, &mut prefill_moe_stats)
                 };
-                step_forward(token, pos, in_decode, &mut state, dstats, mstats);
+                step_forward(token, pos, in_decode, &mut state, dstats, mstats, &mut gpu_moe);
 
                 let next_token = if pos + 1 < prompt_tokens.len() {
                     prompt_tokens[pos + 1]

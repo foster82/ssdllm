@@ -35,7 +35,7 @@ Tier 3 (NVMe SSD, Direct I/O `FILE_FLAG_NO_BUFFERING`)
 |---|---:|---:|---|
 | **OLMoE-1B-7B (`Q4_0`, 7B MoE)** | **120.74 tok/s** (`4.15 GB` VRAM, Fused 1-Submit!) | 117.86 tok/s | **`ssdllm` wins (+2.4%)!** (`4.69×` vs v0.2) |
 | **TinyLlama 1.1B (`Q8_0`)** | **101.17 tok/s** (`111.2 GB/s`) | 94.80 tok/s | **`ssdllm` wins (+6.7%)!** |
-| **Qwen2.5-3B (`Q4_K_M`)** | **50.27 tok/s** (`96.7 GB/s`, `2.44 GB` VRAM) | 45.73 tok/s | **`ssdllm` wins (+9.9%)!** |
+| **Qwen2.5-3B (`Q4_K_M`)** | **50.93 tok/s** (`97.9 GB/s`, `2.37 GB` VRAM) | 45.73 tok/s | **`ssdllm` wins (+11.4%)!** |
 | **Llama-3.2-3B (`Q4_K_M`)** | **49.87 tok/s** (`100.3 GB/s`, `2.67 GB` VRAM) | 47.58 tok/s | **`ssdllm` wins (+4.8%)!** |
 | **Qwen3-30B-A3B (`Q4_0`, 30B MoE, 17.63 GB)** | **6.67 tok/s** (3-Tier + 1-read `.ssdexp` NVMe) | 10.65 tok/s (Full RAM) | **3.88 GB VRAM + 12 GB RAM + NVMe** (`71.4%` VRAM / `97.1%` 3-tier hit!) |
 
