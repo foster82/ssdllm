@@ -859,19 +859,24 @@ impl<'a> LlamaModel<'a> {
     }
 }
 
-/// Applies standard repetition penalty over the recent token window (`penalty > 1.0` discourages loops).
+/// Applies standard repetition penalty over the recent 64-token window.
+/// Each unique token ID is penalized AT MOST ONCE (never compounded by occurrence count!).
 pub fn apply_repeat_penalty(logits: &mut [f32], recent_tokens: &[u32], penalty: f32) {
     if (penalty - 1.0).abs() < 1e-4 || recent_tokens.is_empty() {
         return;
     }
     let window = &recent_tokens[recent_tokens.len().saturating_sub(64)..];
+    let mut seen: Vec<u32> = Vec::with_capacity(window.len());
     for &tok in window {
-        let idx = tok as usize;
-        if idx < logits.len() {
-            if logits[idx] > 0.0 {
-                logits[idx] /= penalty;
-            } else {
-                logits[idx] *= penalty;
+        if !seen.contains(&tok) {
+            seen.push(tok);
+            let idx = tok as usize;
+            if idx < logits.len() {
+                if logits[idx] > 0.0 {
+                    logits[idx] /= penalty;
+                } else {
+                    logits[idx] *= penalty;
+                }
             }
         }
     }
