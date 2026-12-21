@@ -41,7 +41,7 @@ fn q8_0_matvec(
     @builtin(workgroup_id) wid: vec3<u32>,
     @builtin(local_invocation_id) lid_v: vec3<u32>,
 ) {
-    let row = wid.x;
+    let row = wid.y * 32768u + wid.x;
     let lid = lid_v.x;
     if (row >= mv_params.out_dim) {
         return;
@@ -360,7 +360,7 @@ fn q4_0_matvec(
     @builtin(workgroup_id) wid: vec3<u32>,
     @builtin(local_invocation_id) lid_v: vec3<u32>,
 ) {
-    let row = wid.x;
+    let row = wid.y * 32768u + wid.x;
     let lid = lid_v.x;
     if (row >= mv_params.out_dim) {
         return;
@@ -423,7 +423,7 @@ fn q4_1_matvec(
     @builtin(workgroup_id) wid: vec3<u32>,
     @builtin(local_invocation_id) lid_v: vec3<u32>,
 ) {
-    let row = wid.x;
+    let row = wid.y * 32768u + wid.x;
     let lid = lid_v.x;
     if (row >= mv_params.out_dim) {
         return;
@@ -706,7 +706,7 @@ fn q8_0_matmul_batch(
     @builtin(workgroup_id) wid: vec3<u32>,
     @builtin(local_invocation_id) lid_v: vec3<u32>,
 ) {
-    let row = wid.x;
+    let row = wid.y * 32768u + wid.x;
     let lid = lid_v.x;
     if (row >= mv_params.out_dim) {
         return;
@@ -763,7 +763,7 @@ fn q4_0_matmul_batch(
     @builtin(workgroup_id) wid: vec3<u32>,
     @builtin(local_invocation_id) lid_v: vec3<u32>,
 ) {
-    let row = wid.x;
+    let row = wid.y * 32768u + wid.x;
     let lid = lid_v.x;
     if (row >= mv_params.out_dim) {
         return;
@@ -836,7 +836,7 @@ fn q4_1_matmul_batch(
     @builtin(workgroup_id) wid: vec3<u32>,
     @builtin(local_invocation_id) lid_v: vec3<u32>,
 ) {
-    let row = wid.x;
+    let row = wid.y * 32768u + wid.x;
     let lid = lid_v.x;
     if (row >= mv_params.out_dim) {
         return;
@@ -1832,7 +1832,7 @@ fn q5_k_matvec(
     @builtin(workgroup_id) wid: vec3<u32>,
     @builtin(local_invocation_id) lid_v: vec3<u32>,
 ) {
-    let row = wid.x;
+    let row = wid.y * 32768u + wid.x;
     let lid = lid_v.x;
     if (row >= mv_params.out_dim) {
         return;
@@ -1894,7 +1894,7 @@ fn q5_k_matmul_batch(
     @builtin(workgroup_id) wid: vec3<u32>,
     @builtin(local_invocation_id) lid_v: vec3<u32>,
 ) {
-    let row = wid.x;
+    let row = wid.y * 32768u + wid.x;
     let lid = lid_v.x;
     if (row >= mv_params.out_dim) {
         return;

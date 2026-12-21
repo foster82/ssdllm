@@ -252,6 +252,25 @@ pub fn dequantize_row(bytes: &[u8], dtype: GgmlType, out: &mut [f32]) {
                 }
             }
         }
+        GgmlType::Q5_0 => {
+            // 32 weights per 22-byte block: f16 d (2B) + u32 qh (4B) + 16B low nibbles
+            debug_assert_eq!(n % 32, 0);
+            for (block_idx, block) in bytes.chunks_exact(22).enumerate() {
+                let d = f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
+                let qh = u32::from_le_bytes([block[2], block[3], block[4], block[5]]);
+                let qs = &block[6..22];
+                let dst = &mut out[block_idx * 32..(block_idx + 1) * 32];
+                for j in 0..16 {
+                    let b = qs[j];
+                    let hi0 = ((qh >> j) & 1) << 4;
+                    let hi1 = ((qh >> (j + 16)) & 1) << 4;
+                    let q0 = (((b & 0x0F) as u32 | hi0) as i32) - 16;
+                    let q1 = (((b >> 4) as u32 | hi1) as i32) - 16;
+                    dst[j] = d * (q0 as f32);
+                    dst[j + 16] = d * (q1 as f32);
+                }
+            }
+        }
         GgmlType::Q5_K => {
             // 256 weights per 176-byte super-block (used by Q5_K_M / Q5_K_S models!).
             debug_assert_eq!(n % 256, 0);
@@ -368,6 +387,7 @@ pub fn matmul_vec(
             GgmlType::Q8_0 => dot_q8_0(row_data, x),
             GgmlType::Q4_0 => dot_q4_0(row_data, x),
             GgmlType::Q4_1 => dot_q4_1(row_data, x),
+            GgmlType::Q5_0 => dot_q5_0(row_data, x),
             GgmlType::Q4_K => dot_q4_k(row_data, x),
             GgmlType::Q5_K => dot_q5_k(row_data, x),
             GgmlType::Q3_K => dot_q3_k(row_data, x),
@@ -452,6 +472,27 @@ fn dot_q4_1(row: &[u8], x: &[f32]) -> f32 {
             sum_x += x0 + x1;
         }
         total += d * sum_qx + m * sum_x;
+    }
+    total
+}
+
+#[inline]
+fn dot_q5_0(row: &[u8], x: &[f32]) -> f32 {
+    let mut total = 0.0f32;
+    for (block, x_chunk) in row.chunks_exact(22).zip(x.chunks_exact(32)) {
+        let d = f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
+        let qh = u32::from_le_bytes([block[2], block[3], block[4], block[5]]);
+        let qs = &block[6..22];
+        let mut sum = 0.0f32;
+        for j in 0..16 {
+            let b = qs[j];
+            let hi0 = ((qh >> j) & 1) << 4;
+            let hi1 = ((qh >> (j + 16)) & 1) << 4;
+            let q0 = (((b & 0x0F) as u32 | hi0) as i32 - 16) as f32;
+            let q1 = (((b >> 4) as u32 | hi1) as i32 - 16) as f32;
+            sum += q0 * x_chunk[j] + q1 * x_chunk[j + 16];
+        }
+        total += d * sum;
     }
     total
 }

@@ -33,7 +33,7 @@ impl QuantPipe {
             GgmlType::Q8_0 => Ok(Self::Q8_0),
             GgmlType::Q4_0 => Ok(Self::Q4_0),
             GgmlType::Q4_1 | GgmlType::Q4_K => Ok(Self::Q4_1),
-            GgmlType::Q5_K => Ok(Self::Q5_K),
+            GgmlType::Q5_K | GgmlType::Q5_0 => Ok(Self::Q5_K),
             GgmlType::Q6_K | GgmlType::Q3_K => Ok(Self::Q6_K),
             other => Err(format!("Unsupported GPU dense dtype: {:?}", other)),
         }
@@ -631,17 +631,23 @@ impl GpuEngine {
             QuantPipe::Q8_0 => {
                 pass.set_pipeline(&self.pipe_q8_0);
                 pass.set_bind_group(0, &qb.bg, &[]);
-                pass.dispatch_workgroups(out_dim as u32, 1, 1);
+                let gx = out_dim.min(32_768) as u32;
+                let gy = ((out_dim + 32_767) / 32_768) as u32;
+                pass.dispatch_workgroups(gx, gy, 1);
             }
             QuantPipe::Q4_0 => {
                 pass.set_pipeline(&self.pipe_q4_0);
                 pass.set_bind_group(0, &qb.bg, &[]);
-                pass.dispatch_workgroups(out_dim as u32, 1, 1);
+                let gx = out_dim.min(32_768) as u32;
+                let gy = ((out_dim + 32_767) / 32_768) as u32;
+                pass.dispatch_workgroups(gx, gy, 1);
             }
             QuantPipe::Q4_1 => {
                 pass.set_pipeline(&self.pipe_q4_1);
                 pass.set_bind_group(0, &qb.bg, &[]);
-                pass.dispatch_workgroups(out_dim as u32, 1, 1);
+                let gx = out_dim.min(32_768) as u32;
+                let gy = ((out_dim + 32_767) / 32_768) as u32;
+                pass.dispatch_workgroups(gx, gy, 1);
             }
             QuantPipe::Q4_K => {
                 pass.set_pipeline(&self.pipe_q4_k);
@@ -651,7 +657,9 @@ impl GpuEngine {
             QuantPipe::Q5_K => {
                 pass.set_pipeline(&self.pipe_q5_k);
                 pass.set_bind_group(0, &qb.bg, &[]);
-                pass.dispatch_workgroups(out_dim as u32, 1, 1);
+                let gx = out_dim.min(32_768) as u32;
+                let gy = ((out_dim + 32_767) / 32_768) as u32;
+                pass.dispatch_workgroups(gx, gy, 1);
             }
             QuantPipe::Q6_K => {
                 pass.set_pipeline(&self.pipe_q6_k);
@@ -749,17 +757,23 @@ impl GpuEngine {
             QuantPipe::Q8_0 => {
                 pass.set_pipeline(&self.pipe_q8_0_batch);
                 pass.set_bind_group(0, &qb.bg_batch, &[]);
-                pass.dispatch_workgroups(out_dim as u32, 1, 1);
+                let gx = out_dim.min(32_768) as u32;
+                let gy = ((out_dim + 32_767) / 32_768) as u32;
+                pass.dispatch_workgroups(gx, gy, 1);
             }
             QuantPipe::Q4_0 => {
                 pass.set_pipeline(&self.pipe_q4_0_batch);
                 pass.set_bind_group(0, &qb.bg_batch, &[]);
-                pass.dispatch_workgroups(out_dim as u32, 1, 1);
+                let gx = out_dim.min(32_768) as u32;
+                let gy = ((out_dim + 32_767) / 32_768) as u32;
+                pass.dispatch_workgroups(gx, gy, 1);
             }
             QuantPipe::Q4_1 => {
                 pass.set_pipeline(&self.pipe_q4_1_batch);
                 pass.set_bind_group(0, &qb.bg_batch, &[]);
-                pass.dispatch_workgroups(out_dim as u32, 1, 1);
+                let gx = out_dim.min(32_768) as u32;
+                let gy = ((out_dim + 32_767) / 32_768) as u32;
+                pass.dispatch_workgroups(gx, gy, 1);
             }
             QuantPipe::Q4_K => {
                 pass.set_pipeline(&self.pipe_q4_k_batch);
@@ -769,7 +783,9 @@ impl GpuEngine {
             QuantPipe::Q5_K => {
                 pass.set_pipeline(&self.pipe_q5_k_batch);
                 pass.set_bind_group(0, &qb.bg_batch, &[]);
-                pass.dispatch_workgroups(out_dim as u32, 1, 1);
+                let gx = out_dim.min(32_768) as u32;
+                let gy = ((out_dim + 32_767) / 32_768) as u32;
+                pass.dispatch_workgroups(gx, gy, 1);
             }
             QuantPipe::Q6_K => {
                 pass.set_pipeline(&self.pipe_q6_k_batch);

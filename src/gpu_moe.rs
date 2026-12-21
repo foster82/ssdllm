@@ -1717,7 +1717,7 @@ pub fn soa_packed_bytes(n_elems: usize, dtype: GgmlType) -> usize {
         // v0.4: f16 scales packed 2-per-u32 (matches native Q4_0/Q4_1 byte sizes!)
         GgmlType::Q4_0 => n_blocks * 18,
         GgmlType::Q4_1 | GgmlType::Q4_K => n_blocks * 20, // f16 (d, m) SoA: 1 load, 0 branches -> 50.9 tok/s!
-        GgmlType::Q5_K => n_blocks * 24,                  // f16 (d, m) + u32 qh_mask + 4 u32 nibbles
+        GgmlType::Q5_K | GgmlType::Q5_0 => n_blocks * 24, // f16 (d, m) + u32 qh_mask + 4 u32 nibbles
         GgmlType::Q8_0 => n_blocks * 9 * 4,
         GgmlType::Q6_K | GgmlType::Q3_K => (n_elems / 16) * 18, // Q3_K unpacks losslessly into Q6_K SoA!
         other => panic!("Unsupported SoA dtype: {:?}", other),
@@ -1831,6 +1831,32 @@ pub fn pack_quant_into(raw: &[u8], dtype: GgmlType, out: &mut Vec<u32>) {
                             b_hi[w * 4 + 3],
                         ]));
                     }
+                }
+            }
+        }
+        GgmlType::Q5_0 => {
+            // Unpacks Q5_0 (22 bytes/32 weights) losslessly into our Q5_K GPU SoA format!
+            // w = d * (q - 16) = d * q + (-16 * d)
+            let n_blocks = raw.len() / 22;
+            out.reserve(n_blocks * 6);
+            for block in raw.chunks_exact(22) {
+                let d_bits = u16::from_le_bytes([block[0], block[1]]);
+                let d = f16_to_f32(d_bits);
+                let m_bits = f32_to_f16(-16.0 * d) as u32;
+                out.push((d_bits as u32) | (m_bits << 16));
+            }
+            for block in raw.chunks_exact(22) {
+                out.push(u32::from_le_bytes([block[2], block[3], block[4], block[5]]));
+            }
+            for block in raw.chunks_exact(22) {
+                let qs = &block[6..22];
+                for w in 0..4 {
+                    out.push(u32::from_le_bytes([
+                        qs[w * 4],
+                        qs[w * 4 + 1],
+                        qs[w * 4 + 2],
+                        qs[w * 4 + 3],
+                    ]));
                 }
             }
         }
