@@ -1,0 +1,21 @@
+[package]
+name = "ssdllm"
+version = "0.1.0"
+edition = "2021"
+description = "A from-scratch LLM inference engine built for learning, aiming at SSD-streamed inference of models bigger than RAM/VRAM."
+license = "MIT"
+
+[dependencies]
+# Memory-map the model file (Milestone 1 baseline).
+memmap2 = "0.9"
+# Work-stealing CPU thread pool for parallel matmul on CPU layers.
+rayon = "1"
+# Portable GPU compute (Vulkan / DX12) for Milestone 3 on GTX 1060 6GB.
+wgpu = "24"
+# Minimal 1-function async executor for wgpu setup/readback (no tokio needed).
+pollster = "0.4"
+
+[profile.release]
+codegen-units = 4   # much faster incremental builds
+lto = "thin"        # fast link time with ~same runtime speed
+debug = true        # keep symbols so profilers can show function names

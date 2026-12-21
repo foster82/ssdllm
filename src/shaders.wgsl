@@ -1,0 +1,684 @@
+// =============================================================================
+// ssdllm Milestone 3.5 — Full-GPU WGSL Compute Shaders (1 Submit Per Token!)
+// =============================================================================
+//
+// Six readable compute shaders run an ENTIRE Transformer pass inside GTX 1060
+// VRAM with ZERO per-layer CPU round-trips:
+//   1. `q8_0_matvec`       — Quantized Q8_0 Matrix-Vector Multiply
+//   2. `rmsnorm`           — Root Mean Square Layer Normalization
+//   3. `rope_and_kv_write` — Rotary Position Embeddings + KV Cache update
+//   4. `gqa_attention`     — Grouped-Query Multi-Head Attention (all heads in parallel)
+//   5. `swiglu`            — SwiGLU activation: gate[i] = silu(gate[i]) * up[i]
+//   6. `vec_add`           — Residual connection: dst[i] += src[i]
+
+// -----------------------------------------------------------------------------
+// 1. Coalesced Q8_0 Matrix-Vector Multiply: out[row] = dot(W_row, x)
+// -----------------------------------------------------------------------------
+// Memory layout in `mv_w` (Structure-of-Arrays for 100% coalesced warp reads!):
+//   [0 .. out_dim * n_blocks)                   : f32 scales (1 per 32 weights)
+//   [out_dim * n_blocks .. out_dim * n_blocks*9): u32 packed quants (4 i8s/word)
+//
+// Because all quant words for a row are contiguous (no scale gaps every 8 words),
+// adjacent threads `lid = 0..31` in a warp read 32 consecutive u32 words = ONE
+// single 128-byte GDDR5 burst, and `mv_x` is loaded as 128-bit `vec4<f32>`!
+
+struct MatVecParams {
+    in_dim: u32,
+    out_dim: u32,
+    n_blocks: u32,
+    _pad: u32,
+}
+
+@group(0) @binding(0) var<uniform> mv_params: MatVecParams;
+@group(0) @binding(1) var<storage, read> mv_x: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> mv_w: array<u32>;
+@group(0) @binding(3) var<storage, read_write> mv_out: array<f32>;
+
+var<workgroup> mv_shared: array<f32, 128>;
+
+@compute @workgroup_size(128)
+fn q8_0_matvec(
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(local_invocation_id) lid_v: vec3<u32>,
+) {
+    let row = wid.x;
+    let lid = lid_v.x;
+    if (row >= mv_params.out_dim) {
+        return;
+    }
+
+    let n_blocks = mv_params.n_blocks;
+    let n_words = n_blocks * 8u;
+    let row_scale_base = row * n_blocks;
+    let row_quant_base = mv_params.out_dim * n_blocks + row * n_words;
+
+    var acc: f32 = 0.0;
+    for (var w = lid; w < n_words; w += 128u) {
+        let packed = bitcast<i32>(mv_w[row_quant_base + w]);
+        let scale = bitcast<f32>(mv_w[row_scale_base + (w >> 3u)]);
+        let xv = mv_x[w];
+        let qv = vec4<f32>(
+            f32(extractBits(packed, 0u, 8u)),
+            f32(extractBits(packed, 8u, 8u)),
+            f32(extractBits(packed, 16u, 8u)),
+            f32(extractBits(packed, 24u, 8u)),
+        );
+        acc += dot(qv, xv) * scale;
+    }
+
+    mv_shared[lid] = acc;
+    workgroupBarrier();
+
+    if (lid < 64u) { mv_shared[lid] += mv_shared[lid + 64u]; }
+    workgroupBarrier();
+    if (lid < 32u) { mv_shared[lid] += mv_shared[lid + 32u]; }
+    workgroupBarrier();
+    if (lid < 16u) { mv_shared[lid] += mv_shared[lid + 16u]; }
+    workgroupBarrier();
+    if (lid < 8u)  { mv_shared[lid] += mv_shared[lid + 8u]; }
+    workgroupBarrier();
+    if (lid < 4u)  { mv_shared[lid] += mv_shared[lid + 4u]; }
+    workgroupBarrier();
+    if (lid < 2u)  { mv_shared[lid] += mv_shared[lid + 2u]; }
+    workgroupBarrier();
+
+    if (lid == 0u) {
+        mv_out[row] = mv_shared[0] + mv_shared[1];
+    }
+}
+
+// -----------------------------------------------------------------------------
+// 2. RMSNorm: out[i] = (x[i] / sqrt(mean(x^2) + eps)) * weight[i]
+// -----------------------------------------------------------------------------
+struct NormParams {
+    dim: u32,
+    eps: f32,
+    _p0: u32,
+    _p1: u32,
+}
+
+@group(0) @binding(0) var<uniform> norm_params: NormParams;
+@group(0) @binding(1) var<storage, read> norm_x: array<f32>;
+@group(0) @binding(2) var<storage, read> norm_w: array<f32>;
+@group(0) @binding(3) var<storage, read_write> norm_out: array<f32>;
+
+var<workgroup> norm_shared: array<f32, 256>;
+
+@compute @workgroup_size(256)
+fn rmsnorm(@builtin(local_invocation_id) lid_v: vec3<u32>) {
+    let lid = lid_v.x;
+    let dim = norm_params.dim;
+
+    var ss: f32 = 0.0;
+    for (var i = lid; i < dim; i += 256u) {
+        let v = norm_x[i];
+        ss += v * v;
+    }
+    norm_shared[lid] = ss;
+    workgroupBarrier();
+
+    if (lid < 128u) { norm_shared[lid] += norm_shared[lid + 128u]; }
+    workgroupBarrier();
+    if (lid < 64u)  { norm_shared[lid] += norm_shared[lid + 64u]; }
+    workgroupBarrier();
+    if (lid < 32u)  { norm_shared[lid] += norm_shared[lid + 32u]; }
+    workgroupBarrier();
+    if (lid < 16u)  { norm_shared[lid] += norm_shared[lid + 16u]; }
+    workgroupBarrier();
+    if (lid < 8u)   { norm_shared[lid] += norm_shared[lid + 8u]; }
+    workgroupBarrier();
+    if (lid < 4u)   { norm_shared[lid] += norm_shared[lid + 4u]; }
+    workgroupBarrier();
+    if (lid < 2u)   { norm_shared[lid] += norm_shared[lid + 2u]; }
+    workgroupBarrier();
+
+    let total_ss = norm_shared[0] + norm_shared[1];
+    let inv_rms = inverseSqrt(total_ss / f32(dim) + norm_params.eps);
+
+    for (var i = lid; i < dim; i += 256u) {
+        norm_out[i] = norm_x[i] * inv_rms * norm_w[i];
+    }
+}
+
+// -----------------------------------------------------------------------------
+// 3. RoPE + KV Cache Write (all pairs in Q and K rotated in parallel)
+// -----------------------------------------------------------------------------
+struct AttnConfig {
+    n_heads: u32,
+    n_kv_heads: u32,
+    head_dim: u32,
+    kv_dim: u32,
+    freq_base: f32,
+    inv_sqrt_d: f32,
+    kv_mul: u32,
+    _pad: u32,
+}
+
+struct PosUniform {
+    pos: u32,
+    _p0: u32,
+    _p1: u32,
+    _p2: u32,
+}
+
+@group(0) @binding(0) var<uniform> rope_cfg: AttnConfig;
+@group(0) @binding(1) var<uniform> rope_pos: PosUniform;
+@group(0) @binding(2) var<storage, read_write> rope_q: array<f32>;
+@group(0) @binding(3) var<storage, read> rope_k: array<f32>;
+@group(0) @binding(4) var<storage, read> rope_v: array<f32>;
+@group(0) @binding(5) var<storage, read_write> rope_k_cache: array<f32>;
+@group(0) @binding(6) var<storage, read_write> rope_v_cache: array<f32>;
+
+@compute @workgroup_size(256)
+fn rope_and_kv_write(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let p = gid.x;
+    let half_head = rope_cfg.head_dim / 2u;
+    let total_q_pairs = rope_cfg.n_heads * half_head;
+    if (p >= total_q_pairs) {
+        return;
+    }
+
+    let pair_in_head = p % half_head;
+    let i = pair_in_head * 2u;
+    let freq = 1.0 / pow(rope_cfg.freq_base, f32(i) / f32(rope_cfg.head_dim));
+    let angle = f32(rope_pos.pos) * freq;
+    let c = cos(angle);
+    let s = sin(angle);
+
+    let idx = p * 2u;
+    let q0 = rope_q[idx];
+    let q1 = rope_q[idx + 1u];
+    rope_q[idx] = q0 * c - q1 * s;
+    rope_q[idx + 1u] = q0 * s + q1 * c;
+
+    // Also rotate K and write K & V into this layer's VRAM KV Cache at slot `pos`.
+    let total_kv_pairs = rope_cfg.n_kv_heads * half_head;
+    if (p < total_kv_pairs) {
+        let k0 = rope_k[idx];
+        let k1 = rope_k[idx + 1u];
+        let cache_idx = rope_pos.pos * rope_cfg.kv_dim + idx;
+        rope_k_cache[cache_idx] = k0 * c - k1 * s;
+        rope_k_cache[cache_idx + 1u] = k0 * s + k1 * c;
+        rope_v_cache[cache_idx] = rope_v[idx];
+        rope_v_cache[cache_idx + 1u] = rope_v[idx + 1u];
+    }
+}
+
+// -----------------------------------------------------------------------------
+// 4. Grouped-Query Multi-Head Attention (1 workgroup of 64 threads per Q head)
+// -----------------------------------------------------------------------------
+@group(0) @binding(0) var<uniform> attn_cfg: AttnConfig;
+@group(0) @binding(1) var<uniform> attn_pos: PosUniform;
+@group(0) @binding(2) var<storage, read> attn_q: array<f32>;
+@group(0) @binding(3) var<storage, read> attn_k_cache: array<f32>;
+@group(0) @binding(4) var<storage, read> attn_v_cache: array<f32>;
+@group(0) @binding(5) var<storage, read_write> attn_out: array<f32>;
+
+var<workgroup> s_q: array<f32, 128>;
+var<workgroup> s_att: array<f32, 2048>;
+var<workgroup> s_red: array<f32, 64>;
+
+@compute @workgroup_size(64)
+fn gqa_attention(
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(local_invocation_id) lid_v: vec3<u32>,
+) {
+    let h = wid.x;
+    let lid = lid_v.x;
+    let head_dim = attn_cfg.head_dim;
+    let kv_dim = attn_cfg.kv_dim;
+    let kv_head = h / attn_cfg.kv_mul;
+    let pos = attn_pos.pos;
+    let seq_len = pos + 1u;
+
+    // Load this head's Query vector into fast workgroup shared memory.
+    let q_base = h * head_dim;
+    for (var d = lid; d < head_dim; d += 64u) {
+        s_q[d] = attn_q[q_base + d];
+    }
+    workgroupBarrier();
+
+    // Pass 1: Compute attention scores s_att[t] = dot(q, k_cache[t]) / sqrt(head_dim)
+    var local_max: f32 = -3.402823e+38;
+    let kv_head_off = kv_head * head_dim;
+    for (var t = lid; t < seq_len; t += 64u) {
+        let k_base = t * kv_dim + kv_head_off;
+        var score: f32 = 0.0;
+        for (var d = 0u; d < head_dim; d += 1u) {
+            score += s_q[d] * attn_k_cache[k_base + d];
+        }
+        score *= attn_cfg.inv_sqrt_d;
+        s_att[t] = score;
+        local_max = max(local_max, score);
+    }
+
+    // Reduce max score across all 64 threads for numerically stable softmax.
+    s_red[lid] = local_max;
+    workgroupBarrier();
+    if (lid < 32u) { s_red[lid] = max(s_red[lid], s_red[lid + 32u]); }
+    workgroupBarrier();
+    if (lid < 16u) { s_red[lid] = max(s_red[lid], s_red[lid + 16u]); }
+    workgroupBarrier();
+    if (lid < 8u)  { s_red[lid] = max(s_red[lid], s_red[lid + 8u]); }
+    workgroupBarrier();
+    if (lid < 4u)  { s_red[lid] = max(s_red[lid], s_red[lid + 4u]); }
+    workgroupBarrier();
+    if (lid < 2u)  { s_red[lid] = max(s_red[lid], s_red[lid + 2u]); }
+    workgroupBarrier();
+    let max_val = max(s_red[0], s_red[1]);
+    workgroupBarrier();
+
+    // Pass 2: Exponentiate and sum for softmax normalization.
+    var local_sum: f32 = 0.0;
+    for (var t = lid; t < seq_len; t += 64u) {
+        let w = exp(s_att[t] - max_val);
+        s_att[t] = w;
+        local_sum += w;
+    }
+
+    s_red[lid] = local_sum;
+    workgroupBarrier();
+    if (lid < 32u) { s_red[lid] += s_red[lid + 32u]; }
+    workgroupBarrier();
+    if (lid < 16u) { s_red[lid] += s_red[lid + 16u]; }
+    workgroupBarrier();
+    if (lid < 8u)  { s_red[lid] += s_red[lid + 8u]; }
+    workgroupBarrier();
+    if (lid < 4u)  { s_red[lid] += s_red[lid + 4u]; }
+    workgroupBarrier();
+    if (lid < 2u)  { s_red[lid] += s_red[lid + 2u]; }
+    workgroupBarrier();
+    let inv_sum = 1.0 / (s_red[0] + s_red[1]);
+
+    for (var t = lid; t < seq_len; t += 64u) {
+        s_att[t] *= inv_sum;
+    }
+    workgroupBarrier();
+
+    // Pass 3: Weighted sum of past Value vectors -> attn_out (coalesced across d!)
+    for (var d = lid; d < head_dim; d += 64u) {
+        var acc: f32 = 0.0;
+        for (var t = 0u; t < seq_len; t += 1u) {
+            acc += s_att[t] * attn_v_cache[t * kv_dim + kv_head_off + d];
+        }
+        attn_out[q_base + d] = acc;
+    }
+}
+
+// -----------------------------------------------------------------------------
+// 5. SwiGLU: gate[i] = silu(gate[i]) * up[i]
+// -----------------------------------------------------------------------------
+struct VecParams {
+    len: u32,
+    _p0: u32,
+    _p1: u32,
+    _p2: u32,
+}
+
+@group(0) @binding(0) var<uniform> vec_params: VecParams;
+@group(0) @binding(1) var<storage, read_write> vec_a: array<f32>;
+@group(0) @binding(2) var<storage, read> vec_b: array<f32>;
+
+@compute @workgroup_size(256)
+fn swiglu(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    if (i < vec_params.len) {
+        let g = vec_a[i];
+        vec_a[i] = (g / (1.0 + exp(-g))) * vec_b[i];
+    }
+}
+
+// -----------------------------------------------------------------------------
+// 6. Residual Vector Add: a[i] += b[i]
+// -----------------------------------------------------------------------------
+@compute @workgroup_size(256)
+fn vec_add(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    if (i < vec_params.len) {
+        vec_a[i] += vec_b[i];
+    }
+}
+
+// =============================================================================
+// Milestone 5 Additions — Q4_0 / Q4_1 / F32 MatVec, NeoX RoPE, Scaled Add
+// =============================================================================
+
+// -----------------------------------------------------------------------------
+// 7. Coalesced SoA Q4_0 Matrix-Vector Multiply (32 weights per 4 u32 words)
+// -----------------------------------------------------------------------------
+// Memory layout in `mv_w`:
+//   [0 .. out_dim * n_blocks)                   : f32 scales (1 per 32 weights)
+//   [out_dim * n_blocks .. out_dim * n_blocks*5): u32 packed nibbles (8 weights/word)
+// Each word `w` holds 4 bytes; low nibbles = elems 0..16, high nibbles = elems 16..32.
+@compute @workgroup_size(128)
+fn q4_0_matvec(
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(local_invocation_id) lid_v: vec3<u32>,
+) {
+    let row = wid.x;
+    let lid = lid_v.x;
+    if (row >= mv_params.out_dim) {
+        return;
+    }
+
+    let n_blocks = mv_params.n_blocks;
+    let n_words = n_blocks * 4u;
+    let row_scale_base = row * n_blocks;
+    let row_quant_base = mv_params.out_dim * n_blocks + row * n_words;
+
+    var acc: f32 = 0.0;
+    for (var w = lid; w < n_words; w += 128u) {
+        let b = w >> 2u;
+        let sub = w & 3u;
+        let packed = mv_w[row_quant_base + w];
+        let scale = bitcast<f32>(mv_w[row_scale_base + b]);
+
+        let lo = vec4<f32>(
+            f32((packed & 0xFu)) - 8.0,
+            f32(((packed >> 8u) & 0xFu)) - 8.0,
+            f32(((packed >> 16u) & 0xFu)) - 8.0,
+            f32(((packed >> 24u) & 0xFu)) - 8.0,
+        );
+        let hi = vec4<f32>(
+            f32(((packed >> 4u) & 0xFu)) - 8.0,
+            f32(((packed >> 12u) & 0xFu)) - 8.0,
+            f32(((packed >> 20u) & 0xFu)) - 8.0,
+            f32(((packed >> 28u) & 0xFu)) - 8.0,
+        );
+
+        let x_lo = mv_x[b * 8u + sub];
+        let x_hi = mv_x[b * 8u + 4u + sub];
+        acc += (dot(lo, x_lo) + dot(hi, x_hi)) * scale;
+    }
+
+    mv_shared[lid] = acc;
+    workgroupBarrier();
+    if (lid < 64u) { mv_shared[lid] += mv_shared[lid + 64u]; }
+    workgroupBarrier();
+    if (lid < 32u) { mv_shared[lid] += mv_shared[lid + 32u]; }
+    workgroupBarrier();
+    if (lid < 16u) { mv_shared[lid] += mv_shared[lid + 16u]; }
+    workgroupBarrier();
+    if (lid < 8u)  { mv_shared[lid] += mv_shared[lid + 8u]; }
+    workgroupBarrier();
+    if (lid < 4u)  { mv_shared[lid] += mv_shared[lid + 4u]; }
+    workgroupBarrier();
+    if (lid < 2u)  { mv_shared[lid] += mv_shared[lid + 2u]; }
+    workgroupBarrier();
+    if (lid == 0u) {
+        mv_out[row] = mv_shared[0] + mv_shared[1];
+    }
+}
+
+// -----------------------------------------------------------------------------
+// 8. Coalesced SoA Q4_1 Matrix-Vector Multiply (scale `d` + min `m` per block)
+// -----------------------------------------------------------------------------
+// Memory layout in `mv_w`:
+//   [0 .. out_dim * n_blocks * 2)                   : (d_f32, m_f32) pairs
+//   [out_dim * n_blocks * 2 .. out_dim * n_blocks*6): u32 packed unsigned nibbles
+@compute @workgroup_size(128)
+fn q4_1_matvec(
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(local_invocation_id) lid_v: vec3<u32>,
+) {
+    let row = wid.x;
+    let lid = lid_v.x;
+    if (row >= mv_params.out_dim) {
+        return;
+    }
+
+    let n_blocks = mv_params.n_blocks;
+    let n_words = n_blocks * 4u;
+    let row_scale_base = row * n_blocks * 2u;
+    let row_quant_base = mv_params.out_dim * n_blocks * 2u + row * n_words;
+
+    var acc: f32 = 0.0;
+    let ones = vec4<f32>(1.0, 1.0, 1.0, 1.0);
+    for (var w = lid; w < n_words; w += 128u) {
+        let b = w >> 2u;
+        let sub = w & 3u;
+        let packed = mv_w[row_quant_base + w];
+        let d = bitcast<f32>(mv_w[row_scale_base + b * 2u]);
+        let m = bitcast<f32>(mv_w[row_scale_base + b * 2u + 1u]);
+
+        let lo = vec4<f32>(
+            f32((packed & 0xFu)),
+            f32(((packed >> 8u) & 0xFu)),
+            f32(((packed >> 16u) & 0xFu)),
+            f32(((packed >> 24u) & 0xFu)),
+        );
+        let hi = vec4<f32>(
+            f32(((packed >> 4u) & 0xFu)),
+            f32(((packed >> 12u) & 0xFu)),
+            f32(((packed >> 20u) & 0xFu)),
+            f32(((packed >> 28u) & 0xFu)),
+        );
+
+        let x_lo = mv_x[b * 8u + sub];
+        let x_hi = mv_x[b * 8u + 4u + sub];
+        acc += (dot(lo, x_lo) + dot(hi, x_hi)) * d + (dot(ones, x_lo) + dot(ones, x_hi)) * m;
+    }
+
+    mv_shared[lid] = acc;
+    workgroupBarrier();
+    if (lid < 64u) { mv_shared[lid] += mv_shared[lid + 64u]; }
+    workgroupBarrier();
+    if (lid < 32u) { mv_shared[lid] += mv_shared[lid + 32u]; }
+    workgroupBarrier();
+    if (lid < 16u) { mv_shared[lid] += mv_shared[lid + 16u]; }
+    workgroupBarrier();
+    if (lid < 8u)  { mv_shared[lid] += mv_shared[lid + 8u]; }
+    workgroupBarrier();
+    if (lid < 4u)  { mv_shared[lid] += mv_shared[lid + 4u]; }
+    workgroupBarrier();
+    if (lid < 2u)  { mv_shared[lid] += mv_shared[lid + 2u]; }
+    workgroupBarrier();
+    if (lid == 0u) {
+        mv_out[row] = mv_shared[0] + mv_shared[1];
+    }
+}
+
+// -----------------------------------------------------------------------------
+// 9. F32 Matrix-Vector Multiply (used for the tiny MoE Router `[64, 2048]`)
+// -----------------------------------------------------------------------------
+@compute @workgroup_size(128)
+fn f32_matvec(
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(local_invocation_id) lid_v: vec3<u32>,
+) {
+    let row = wid.x;
+    let lid = lid_v.x;
+    if (row >= mv_params.out_dim) {
+        return;
+    }
+
+    let n_vec4 = mv_params.in_dim / 4u;
+    let row_base = row * mv_params.in_dim;
+    var acc: f32 = 0.0;
+    for (var w = lid; w < n_vec4; w += 128u) {
+        let base = row_base + w * 4u;
+        let wv = vec4<f32>(
+            bitcast<f32>(mv_w[base]),
+            bitcast<f32>(mv_w[base + 1u]),
+            bitcast<f32>(mv_w[base + 2u]),
+            bitcast<f32>(mv_w[base + 3u]),
+        );
+        acc += dot(wv, mv_x[w]);
+    }
+
+    mv_shared[lid] = acc;
+    workgroupBarrier();
+    if (lid < 64u) { mv_shared[lid] += mv_shared[lid + 64u]; }
+    workgroupBarrier();
+    if (lid < 32u) { mv_shared[lid] += mv_shared[lid + 32u]; }
+    workgroupBarrier();
+    if (lid < 16u) { mv_shared[lid] += mv_shared[lid + 16u]; }
+    workgroupBarrier();
+    if (lid < 8u)  { mv_shared[lid] += mv_shared[lid + 8u]; }
+    workgroupBarrier();
+    if (lid < 4u)  { mv_shared[lid] += mv_shared[lid + 4u]; }
+    workgroupBarrier();
+    if (lid < 2u)  { mv_shared[lid] += mv_shared[lid + 2u]; }
+    workgroupBarrier();
+    if (lid == 0u) {
+        mv_out[row] = mv_shared[0] + mv_shared[1];
+    }
+}
+
+// -----------------------------------------------------------------------------
+// 10. NeoX / Half-Split RoPE + KV Cache Write (used by OLMoE / Qwen)
+// -----------------------------------------------------------------------------
+@compute @workgroup_size(256)
+fn rope_neox_and_kv_write(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let p = gid.x;
+    let half_head = rope_cfg.head_dim / 2u;
+    let total_q_pairs = rope_cfg.n_heads * half_head;
+    if (p >= total_q_pairs) {
+        return;
+    }
+
+    let head_idx = p / half_head;
+    let i = p % half_head;
+    let freq = 1.0 / pow(rope_cfg.freq_base, f32(2u * i) / f32(rope_cfg.head_dim));
+    let angle = f32(rope_pos.pos) * freq;
+    let c = cos(angle);
+    let s = sin(angle);
+
+    let idx0 = head_idx * rope_cfg.head_dim + i;
+    let idx1 = idx0 + half_head;
+    let q0 = rope_q[idx0];
+    let q1 = rope_q[idx1];
+    rope_q[idx0] = q0 * c - q1 * s;
+    rope_q[idx1] = q0 * s + q1 * c;
+
+    let total_kv_pairs = rope_cfg.n_kv_heads * half_head;
+    if (p < total_kv_pairs) {
+        let k0 = rope_k[idx0];
+        let k1 = rope_k[idx1];
+        let cache_base = rope_pos.pos * rope_cfg.kv_dim;
+        rope_k_cache[cache_base + idx0] = k0 * c - k1 * s;
+        rope_k_cache[cache_base + idx1] = k0 * s + k1 * c;
+        rope_v_cache[cache_base + idx0] = rope_v[idx0];
+        rope_v_cache[cache_base + idx1] = rope_v[idx1];
+    }
+}
+
+// -----------------------------------------------------------------------------
+// 11. Scaled Vector Accumulate: a[i] += scale * b[i] (for MoE expert blending)
+// -----------------------------------------------------------------------------
+struct ScaleVecParams {
+    len: u32,
+    scale: f32,
+    zero_first: u32,
+    _pad: u32,
+}
+
+@group(0) @binding(0) var<uniform> sv_params: ScaleVecParams;
+@group(0) @binding(1) var<storage, read_write> sv_a: array<f32>;
+@group(0) @binding(2) var<storage, read> sv_b: array<f32>;
+
+@compute @workgroup_size(256)
+fn vec_add_scaled(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    if (i < sv_params.len) {
+        if (sv_params.zero_first != 0u) {
+            sv_a[i] = sv_params.scale * sv_b[i];
+        } else {
+            sv_a[i] += sv_params.scale * sv_b[i];
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// 12. Coalesced SoA Q6_K Matrix-Vector Multiply (16-element sub-blocks, 2D grid)
+// -----------------------------------------------------------------------------
+// Supports vocabularies > 65,535 (e.g. Qwen3's 151,936 tokens!) via 2D dispatch:
+//   row = wid.y * 32768u + wid.x
+@compute @workgroup_size(128)
+fn q6_k_matvec(
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(local_invocation_id) lid_v: vec3<u32>,
+) {
+    let row = wid.y * 32768u + wid.x;
+    let lid = lid_v.x;
+    if (row >= mv_params.out_dim) {
+        return;
+    }
+
+    let n_sub = mv_params.n_blocks;
+    let n_words = n_sub * 4u;
+    let row_scale_base = row * n_sub;
+    let row_quant_base = mv_params.out_dim * n_sub + row * n_words;
+
+    var acc: f32 = 0.0;
+    for (var w = lid; w < n_words; w += 128u) {
+        let packed = bitcast<i32>(mv_w[row_quant_base + w]);
+        let scale = bitcast<f32>(mv_w[row_scale_base + (w >> 2u)]);
+        let xv = mv_x[w];
+        let qv = vec4<f32>(
+            f32(extractBits(packed, 0u, 8u)),
+            f32(extractBits(packed, 8u, 8u)),
+            f32(extractBits(packed, 16u, 8u)),
+            f32(extractBits(packed, 24u, 8u)),
+        );
+        acc += dot(qv, xv) * scale;
+    }
+
+    mv_shared[lid] = acc;
+    workgroupBarrier();
+    if (lid < 64u) { mv_shared[lid] += mv_shared[lid + 64u]; }
+    workgroupBarrier();
+    if (lid < 32u) { mv_shared[lid] += mv_shared[lid + 32u]; }
+    workgroupBarrier();
+    if (lid < 16u) { mv_shared[lid] += mv_shared[lid + 16u]; }
+    workgroupBarrier();
+    if (lid < 8u)  { mv_shared[lid] += mv_shared[lid + 8u]; }
+    workgroupBarrier();
+    if (lid < 4u)  { mv_shared[lid] += mv_shared[lid + 4u]; }
+    workgroupBarrier();
+    if (lid < 2u)  { mv_shared[lid] += mv_shared[lid + 2u]; }
+    workgroupBarrier();
+    if (lid == 0u) {
+        mv_out[row] = mv_shared[0] + mv_shared[1];
+    }
+}
+
+// -----------------------------------------------------------------------------
+// 13. Per-Head RMSNorm (used by Qwen3-MoE QK-Norm: 1 workgroup per head)
+// -----------------------------------------------------------------------------
+@compute @workgroup_size(128)
+fn rmsnorm_per_head(
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(local_invocation_id) lid_v: vec3<u32>,
+) {
+    let h = wid.x;
+    let lid = lid_v.x;
+    let head_dim = norm_params.dim;
+    let base = h * head_dim;
+
+    var ss: f32 = 0.0;
+    for (var i = lid; i < head_dim; i += 128u) {
+        let v = norm_x[base + i];
+        ss += v * v;
+    }
+    norm_shared[lid] = ss;
+    workgroupBarrier();
+
+    if (lid < 64u) { norm_shared[lid] += norm_shared[lid + 64u]; }
+    workgroupBarrier();
+    if (lid < 32u) { norm_shared[lid] += norm_shared[lid + 32u]; }
+    workgroupBarrier();
+    if (lid < 16u) { norm_shared[lid] += norm_shared[lid + 16u]; }
+    workgroupBarrier();
+    if (lid < 8u)  { norm_shared[lid] += norm_shared[lid + 8u]; }
+    workgroupBarrier();
+    if (lid < 4u)  { norm_shared[lid] += norm_shared[lid + 4u]; }
+    workgroupBarrier();
+    if (lid < 2u)  { norm_shared[lid] += norm_shared[lid + 2u]; }
+    workgroupBarrier();
+
+    let inv_rms = inverseSqrt((norm_shared[0] + norm_shared[1]) / f32(head_dim) + norm_params.eps);
+    for (var i = lid; i < head_dim; i += 128u) {
+        norm_out[base + i] = norm_x[base + i] * inv_rms * norm_w[i];
+    }
+}

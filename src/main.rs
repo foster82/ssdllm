@@ -1,0 +1,699 @@
+//! # ssdllm — A From-Scratch 3-Tier & MoE SSD-Streamed LLM Inference Engine
+//!
+//! Subcommands:
+//! - `ssdllm [run] <model.gguf> [options]`   Single-prompt generation & benchmark
+//! - `ssdllm chat <model.gguf> [options]`    Interactive multi-turn chat (persistent KV cache)
+//! - `ssdllm serve <model.gguf> [options]`   OpenAI-compatible HTTP server (`/v1/chat/completions`)
+//! - `ssdllm pack <in.gguf> <out.ssdexp>`    Repack MoE experts into contiguous 4096B-aligned GPU SoA format
+
+mod gguf;
+mod gpu;
+mod gpu_moe;
+mod math;
+mod model;
+mod moe;
+mod pack;
+mod server;
+mod streamer;
+mod tokenizer;
+
+use gguf::GgufFile;
+use gpu::GpuEngine;
+use gpu_moe::GpuMoeEngine;
+use model::{sample_argmax, sample_top_p, LlamaModel, RunState};
+use moe::{CachePolicy, ExpertCache, MoeStats};
+use std::io::{self, BufRead, Write};
+use std::path::PathBuf;
+use std::time::Instant;
+use streamer::{LayerStreamer, StreamStats};
+use tokenizer::Tokenizer;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RunMode {
+    Mmap,
+    Stream,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Command {
+    Run,
+    Chat,
+    Serve,
+}
+
+fn print_help() {
+    println!("ssdllm — From-scratch 3-tier (VRAM -> RAM -> NVMe) LLM inference engine");
+    println!();
+    println!("Usage:");
+    println!("  ssdllm [run] <model.gguf> [options]       Run single prompt & benchmark");
+    println!("  ssdllm chat  <model.gguf> [options]       Interactive multi-turn chat");
+    println!("  ssdllm serve <model.gguf> [options]       OpenAI-compatible HTTP API");
+    println!("  ssdllm pack  <model.gguf> <out.ssdexp>    Pack MoE experts for 1-read NVMe");
+    println!();
+    println!("Options:");
+    println!("  -p, --prompt <text>           Input prompt (for run)");
+    println!("  -n, --steps <N>               Max tokens to generate (default: 48)");
+    println!("  -t, --temp <T>                Sampling temperature, 0 = greedy (default: 0)");
+    println!("      --top-p <P>               Top-p nucleus threshold (default: 0.9)");
+    println!("  -m, --mode <mmap|stream>      Host loading mode (default: mmap)");
+    println!("      --direct-io               Bypass Windows OS file cache (FILE_FLAG_NO_BUFFERING)");
+    println!("  -ngl, --gpu-layers <K>        Offload K layers to GPU VRAM (or >0 for GPU MoE)");
+    println!("      --expert-cache-mb <M|auto> Tier 1 MoE expert cache (default: auto for GPU, 512 for CPU)");
+    println!("      --ram-expert-cache-mb <R>  Tier 2 RAM expert cache in GPU MoE mode (default: 2048)");
+    println!("      --cache-policy <lru|lfu>   CPU MoE cache eviction policy (default: lru)");
+    println!("      --expert-pack <file>       Use pre-packed .ssdexp file for 1-read NVMe misses");
+    println!("      --no-think                 Skip <think> reasoning block on Qwen3 models");
+    println!("      --port <P>                 HTTP server port for `serve` (default: 8080)");
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+
+    // Handle `ssdllm pack <in.gguf> <out.ssdexp>` immediately
+    if args.get(1).map(|s| s.as_str()) == Some("pack") {
+        if args.len() < 4 {
+            eprintln!("Usage: ssdllm pack <model.gguf> <out.ssdexp>");
+            std::process::exit(1);
+        }
+        if let Err(e) = pack::pack_moe_experts(&args[2], &args[3]) {
+            eprintln!("Pack error: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    let mut cmd = Command::Run;
+    let mut i = 1usize;
+    if let Some(first) = args.get(1) {
+        match first.as_str() {
+            "run" => {
+                cmd = Command::Run;
+                i = 2;
+            }
+            "chat" => {
+                cmd = Command::Chat;
+                i = 2;
+            }
+            "serve" => {
+                cmd = Command::Serve;
+                i = 2;
+            }
+            "--help" | "-h" => {
+                print_help();
+                return;
+            }
+            _ => {}
+        }
+    }
+
+    let mut model_path = "models/tinyllama-1.1b-chat-v1.0.Q8_0.gguf".to_string();
+    let mut prompt =
+        "Once upon a time, a curious engineer built an AI engine from scratch.".to_string();
+    let mut steps: usize = if cmd == Command::Chat { 160 } else { 48 };
+    let mut temp: f32 = if cmd == Command::Chat { 0.7 } else { 0.0 };
+    let mut top_p: f32 = 0.9;
+    let mut mode = RunMode::Mmap;
+    let mut direct_io = false;
+    let mut gpu_layers: usize = 0;
+    let mut expert_cache_mb: Option<usize> = None; // None = "auto" on GPU, 512 on CPU
+    let mut ram_expert_cache_mb: usize = 2048;
+    let mut cache_policy = CachePolicy::Lru;
+    let mut expert_pack: Option<PathBuf> = None;
+    let mut no_think = false;
+    let mut port: u16 = 8080;
+
+    while i < args.len() {
+        match args[i].as_str() {
+            "--prompt" | "-p" => {
+                i += 1;
+                if i < args.len() {
+                    prompt = args[i].clone();
+                }
+            }
+            "--steps" | "-n" => {
+                i += 1;
+                if i < args.len() {
+                    steps = args[i].parse().expect("Invalid --steps");
+                }
+            }
+            "--temp" | "-t" => {
+                i += 1;
+                if i < args.len() {
+                    temp = args[i].parse().expect("Invalid --temp");
+                }
+            }
+            "--top-p" => {
+                i += 1;
+                if i < args.len() {
+                    top_p = args[i].parse().expect("Invalid --top-p");
+                }
+            }
+            "--mode" | "-m" => {
+                i += 1;
+                if i < args.len() {
+                    mode = match args[i].as_str() {
+                        "mmap" => RunMode::Mmap,
+                        "stream" => RunMode::Stream,
+                        other => {
+                            eprintln!("Unknown --mode '{other}'. Use 'mmap' or 'stream'.");
+                            std::process::exit(1);
+                        }
+                    };
+                }
+            }
+            "--direct-io" => direct_io = true,
+            "--gpu-layers" | "-ngl" => {
+                i += 1;
+                if i < args.len() {
+                    gpu_layers = args[i].parse().expect("Invalid --gpu-layers");
+                }
+            }
+            "--expert-cache-mb" => {
+                i += 1;
+                if i < args.len() {
+                    if args[i].eq_ignore_ascii_case("auto") {
+                        expert_cache_mb = None;
+                    } else {
+                        expert_cache_mb = Some(args[i].parse().expect("Invalid --expert-cache-mb"));
+                    }
+                }
+            }
+            "--no-think" => no_think = true,
+            "--ram-expert-cache-mb" => {
+                i += 1;
+                if i < args.len() {
+                    ram_expert_cache_mb = args[i].parse().expect("Invalid --ram-expert-cache-mb");
+                }
+            }
+            "--cache-policy" => {
+                i += 1;
+                if i < args.len() {
+                    cache_policy = match args[i].as_str() {
+                        "lru" => CachePolicy::Lru,
+                        "lfu" => CachePolicy::Lfu,
+                        other => {
+                            eprintln!("Unknown --cache-policy '{other}'. Use 'lru' or 'lfu'.");
+                            std::process::exit(1);
+                        }
+                    };
+                }
+            }
+            "--expert-pack" => {
+                i += 1;
+                if i < args.len() {
+                    expert_pack = Some(PathBuf::from(&args[i]));
+                }
+            }
+            "--port" => {
+                i += 1;
+                if i < args.len() {
+                    port = args[i].parse().expect("Invalid --port");
+                }
+            }
+            "--help" | "-h" => {
+                print_help();
+                return;
+            }
+            arg if !arg.starts_with('-') => model_path = arg.to_string(),
+            other => {
+                eprintln!("Unknown argument: {other}");
+                std::process::exit(1);
+            }
+        }
+        i += 1;
+    }
+
+    // 1. Load model & tokenizer
+    let t0 = Instant::now();
+    let gguf = GgufFile::open(&model_path).unwrap_or_else(|e| {
+        eprintln!("Error: {e}");
+        std::process::exit(1);
+    });
+    let tok = Tokenizer::from_gguf(&gguf).expect("Failed to load tokenizer");
+    let model = LlamaModel::from_gguf(&gguf, 2048).expect("Failed to load model");
+    let mut state = RunState::new(&model.config);
+    let cfg = &model.config;
+
+    let mut gpu_moe = if cfg.is_moe() && gpu_layers > 0 {
+        Some(
+            GpuMoeEngine::new(
+                &model_path,
+                &gguf,
+                &model,
+                expert_cache_mb,
+                ram_expert_cache_mb,
+                direct_io,
+                expert_pack.as_deref(),
+            )
+            .unwrap_or_else(|e| {
+                eprintln!("GPU MoE init failed: {e}");
+                std::process::exit(1);
+            }),
+        )
+    } else {
+        None
+    };
+
+    let cpu_expert_cache_mb = expert_cache_mb.unwrap_or(512);
+    let mut expert_cache = if cfg.is_moe() && gpu_moe.is_none() && mode == RunMode::Stream {
+        Some(
+            ExpertCache::new(
+                &model_path,
+                &gguf,
+                cfg.n_layers,
+                cfg.n_experts,
+                cpu_expert_cache_mb,
+                direct_io,
+                cache_policy,
+            )
+            .expect("Failed to initialize MoE ExpertCache"),
+        )
+    } else {
+        None
+    };
+
+    let gpu = if !cfg.is_moe() && gpu_layers > 0 {
+        let offload_head = gpu_layers >= cfg.n_layers;
+        Some(GpuEngine::new(&model, gpu_layers, offload_head).unwrap_or_else(|e| {
+            eprintln!("GPU init failed: {e}");
+            std::process::exit(1);
+        }))
+    } else {
+        None
+    };
+
+    let n_gpu = gpu.as_ref().map(|g| g.n_gpu_layers).unwrap_or(0);
+    let mut streamer = if !cfg.is_moe() && mode == RunMode::Stream && n_gpu < cfg.n_layers {
+        Some(
+            LayerStreamer::new(&model_path, &gguf, cfg.n_layers, direct_io)
+                .expect("Failed to initialize LayerStreamer"),
+        )
+    } else {
+        None
+    };
+
+    let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let bytes_per_tok = model.bytes_per_token();
+
+    println!("=== ssdllm ===");
+    println!(
+        "Model:      {} ({:.2} GB, GGUF v{})",
+        model_path,
+        gguf.file_size() as f64 / 1e9,
+        gguf.version
+    );
+    if cfg.is_moe() {
+        println!(
+            "Arch (MoE): {} | dim={} exp_hidden={} layers={} heads={} experts={}/{} active ({:.1}%) vocab={}",
+            cfg.arch,
+            cfg.dim,
+            cfg.hidden_dim,
+            cfg.n_layers,
+            cfg.n_heads,
+            cfg.n_experts_used,
+            cfg.n_experts,
+            (cfg.n_experts_used as f64 / cfg.n_experts as f64) * 100.0,
+            cfg.vocab_size
+        );
+        if let Some(ref gm) = gpu_moe {
+            println!(
+                "GPU MoE:    {} ({}) | Fixed {:.2} GB{} | Tier 1 VRAM {:.2} GB ({}/{} exp) | Tier 2 RAM {} MB ({} exp) | {}{} | init {:.0} ms",
+                gm.adapter_name,
+                gm.backend_name,
+                gm.fixed_vram_bytes as f64 / 1e9,
+                if gm.has_gpu_output_head { " + Q6_K head" } else { "" },
+                gm.cache_vram_bytes as f64 / 1e9,
+                gm.max_vram_experts,
+                gm.total_experts_in_model,
+                ram_expert_cache_mb,
+                gm.max_ram_experts,
+                if direct_io { "Tier 3 DIRECT NVMe" } else { "Tier 3 OS-buffered SSD" },
+                if gm.using_ssd_pack { " (.ssdexp 1-read!)" } else { "" },
+                load_ms
+            );
+        } else if let Some(ref ec) = expert_cache {
+            println!(
+                "MoE Cache:  {} MB {:?} budget ({}/{} experts = {:.1}% of model) | {:.2} MB/expert | {} | init {:.1} ms",
+                cpu_expert_cache_mb,
+                ec.policy,
+                ec.max_entries,
+                ec.total_experts_in_model,
+                (ec.max_entries as f64 / ec.total_experts_in_model as f64) * 100.0,
+                ec.expert_bytes as f64 / 1e6,
+                if direct_io { "DIRECT I/O unbuffered NVMe" } else { "OS-buffered SSD" },
+                load_ms
+            );
+        } else {
+            println!(
+                "MoE Mode:   mmap (active weights {:.2} GB/tok out of {:.2} GB total) | init {:.1} ms",
+                bytes_per_tok as f64 / 1e9,
+                gguf.file_size() as f64 / 1e9,
+                load_ms
+            );
+        }
+    } else {
+        println!(
+            "Arch:       {} | dim={} hidden={} layers={} heads={} kv_heads={} vocab={}",
+            cfg.arch, cfg.dim, cfg.hidden_dim, cfg.n_layers, cfg.n_heads, cfg.n_kv_heads, cfg.vocab_size
+        );
+        if let Some(ref g) = gpu {
+            println!(
+                "Tier 1 GPU: {} ({}) | {}/{} layers{} in VRAM ({:.2} GB) | init {:.0} ms",
+                g.adapter_name,
+                g.backend_name,
+                g.n_gpu_layers,
+                cfg.n_layers,
+                if g.has_output_head { " + output head" } else { "" },
+                g.vram_bytes as f64 / 1e9,
+                load_ms
+            );
+        }
+        if n_gpu < cfg.n_layers {
+            let host_layers = cfg.n_layers - n_gpu;
+            if let Some(ref s) = streamer {
+                println!(
+                    "Tier 3 SSD: {} layers streamed ({}) | 2 ping-pong buffers = {:.1} MB RAM",
+                    host_layers,
+                    if direct_io { "DIRECT I/O unbuffered NVMe" } else { "OS-buffered" },
+                    s.buffer_ram_bytes as f64 / 1e6
+                );
+            } else {
+                println!(
+                    "Tier 2 RAM: {} layers via mmap (loaded in {:.1} ms)",
+                    host_layers, load_ms
+                );
+            }
+        }
+    }
+
+    let effective_max_seq = gpu_moe
+        .as_ref()
+        .map(|gm| gm.max_kv_seq)
+        .unwrap_or(cfg.max_seq_len);
+
+    // Helper closure to run 1 forward step across whichever backend is active
+    let mut rng_state: u64 = 0x1234_5678_9ABC_DEF0;
+
+    let mut step_forward = |token: u32,
+                            pos: usize,
+                            state: &mut RunState,
+                            dstats: &mut StreamStats,
+                            mstats: &mut MoeStats| {
+        if cfg.is_moe() {
+            if let Some(ref mut gm) = gpu_moe {
+                model.embed_token_only(token, state);
+                let got_logits = gm.forward_all_layers(
+                    &state.x,
+                    pos,
+                    &mut state.xb,
+                    &mut state.logits,
+                    &mut state.router_logits,
+                    mstats,
+                );
+                if !got_logits {
+                    state.x.copy_from_slice(&state.xb);
+                    model.compute_logits_only_cpu(state);
+                }
+            } else {
+                model.forward_moe(token, pos, state, expert_cache.as_mut(), mstats);
+            }
+        } else {
+            model.forward_tiered(token, pos, state, gpu.as_ref(), streamer.as_mut(), dstats);
+        }
+    };
+
+    match cmd {
+        Command::Serve => {
+            let model_name = std::path::Path::new(&model_path)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("ssdllm")
+                .to_string();
+
+            let res = server::run_http_server(
+                port,
+                &model_name,
+                tok.chat_template,
+                no_think,
+                |req_prompt, max_toks, req_temp, on_token| {
+                    let ptoks = tok.encode(req_prompt, tok.add_bos_default);
+                    if ptoks.is_empty() {
+                        return (String::new(), 0, 0, 0.0);
+                    }
+                    let t_gen = Instant::now();
+                    let mut dstats = StreamStats::default();
+                    let mut mstats = MoeStats::default();
+                    let mut out_text = String::new();
+                    let mut token = ptoks[0];
+                    let mut prev = None;
+                    let mut generated = 0usize;
+                    let total = (ptoks.len() + max_toks).min(effective_max_seq);
+
+                    for pos in 0..total {
+                        step_forward(token, pos, &mut state, &mut dstats, &mut mstats);
+                        let next_tok = if pos + 1 < ptoks.len() {
+                            ptoks[pos + 1]
+                        } else {
+                            generated += 1;
+                            if req_temp <= 0.0 {
+                                sample_argmax(&state.logits)
+                            } else {
+                                sample_top_p(&mut state.logits, req_temp, top_p, &mut rng_state)
+                            }
+                        };
+                        if pos + 1 >= ptoks.len() {
+                            if tok.is_stop_token(next_tok) {
+                                break;
+                            }
+                            let piece = tok.decode_piece(next_tok, prev);
+                            on_token(&piece);
+                            out_text.push_str(&piece);
+                            if out_text.ends_with("\nUser:") {
+                                out_text.truncate(out_text.len() - 6);
+                                break;
+                            }
+                        }
+                        prev = Some(token);
+                        token = next_tok;
+                    }
+                    (out_text, ptoks.len(), generated, t_gen.elapsed().as_secs_f64())
+                },
+            );
+            if let Err(e) = res {
+                eprintln!("Server error: {e}");
+                std::process::exit(1);
+            }
+        }
+        Command::Chat => {
+            println!(
+                "=== Interactive Chat (Template: {:?} | Persistent KV cache | Type 'exit' to quit) ===",
+                tok.chat_template
+            );
+            let stdin = io::stdin();
+            let mut pos = 0usize;
+            let mut prev_tok: Option<u32> = None;
+            let mut dstats = StreamStats::default();
+            let mut mstats = MoeStats::default();
+
+            loop {
+                print!("\nYou> ");
+                let _ = io::stdout().flush();
+                let mut line = String::new();
+                if stdin.lock().read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                let user_msg = line.trim();
+                if user_msg.is_empty() {
+                    continue;
+                }
+                if user_msg.eq_ignore_ascii_case("exit") || user_msg.eq_ignore_ascii_case("quit") {
+                    break;
+                }
+
+                let turn_prompt = tok.format_chat_turn(user_msg, pos == 0, no_think);
+                let turn_tokens = tok.encode(&turn_prompt, pos == 0 && tok.add_bos_default);
+                if pos + turn_tokens.len() + 8 >= effective_max_seq {
+                    println!("[Context full ({effective_max_seq} tokens) — resetting KV cache]");
+                    pos = 0;
+                }
+
+                // Prefill this turn's prompt tokens into the live KV cache
+                for &t in &turn_tokens[..turn_tokens.len().saturating_sub(1)] {
+                    step_forward(t, pos, &mut state, &mut dstats, &mut mstats);
+                    prev_tok = Some(t);
+                    pos += 1;
+                }
+
+                print!("AI> ");
+                let _ = io::stdout().flush();
+                let t_dec = Instant::now();
+                let mut cur_tok = *turn_tokens.last().unwrap();
+                let mut reply = String::new();
+                let mut gen = 0usize;
+
+                for _ in 0..steps {
+                    if pos >= effective_max_seq {
+                        break;
+                    }
+                    step_forward(cur_tok, pos, &mut state, &mut dstats, &mut mstats);
+                    pos += 1;
+                    let next_tok = if temp <= 0.0 {
+                        sample_argmax(&state.logits)
+                    } else {
+                        sample_top_p(&mut state.logits, temp, top_p, &mut rng_state)
+                    };
+                    if tok.is_stop_token(next_tok) {
+                        break;
+                    }
+                    let piece = tok.decode_piece(next_tok, prev_tok);
+                    print!("{piece}");
+                    let _ = io::stdout().flush();
+                    reply.push_str(&piece);
+                    prev_tok = Some(cur_tok);
+                    cur_tok = next_tok;
+                    gen += 1;
+                    if reply.ends_with("\nUser:") {
+                        break;
+                    }
+                }
+                let dt = t_dec.elapsed().as_secs_f64();
+                println!(
+                    "\n  [{gen} tokens in {:.2}s ({:.1} tok/s) | context {pos}/{effective_max_seq}]",
+                    dt,
+                    gen as f64 / dt.max(1e-6),
+                );
+            }
+        }
+        Command::Run => {
+            let prompt_tokens = tok.encode(&prompt, tok.add_bos_default);
+            println!("Prompt:     \"{}\" ({} tokens)", prompt, prompt_tokens.len());
+            println!("--------------------------------------------------");
+
+            print!("{}", prompt);
+            let _ = io::stdout().flush();
+
+            let mut token = prompt_tokens[0];
+            let mut prev_token = None;
+            let mut prefill_time = 0.0f64;
+            let mut decode_start: Option<Instant> = None;
+            let mut generated = 0usize;
+            let mut decode_stats = StreamStats::default();
+            let mut prefill_stats = StreamStats::default();
+            let mut decode_moe_stats = MoeStats::default();
+            let mut prefill_moe_stats = MoeStats::default();
+
+            let prefill_t0 = Instant::now();
+            let total_steps = (prompt_tokens.len() + steps).min(effective_max_seq);
+
+            for pos in 0..total_steps {
+                let in_decode = pos + 1 >= prompt_tokens.len();
+                let (dstats, mstats) = if in_decode {
+                    (&mut decode_stats, &mut decode_moe_stats)
+                } else {
+                    (&mut prefill_stats, &mut prefill_moe_stats)
+                };
+                step_forward(token, pos, &mut state, dstats, mstats);
+
+                let next_token = if pos + 1 < prompt_tokens.len() {
+                    prompt_tokens[pos + 1]
+                } else {
+                    if decode_start.is_none() {
+                        prefill_time = prefill_t0.elapsed().as_secs_f64();
+                        decode_start = Some(Instant::now());
+                    }
+                    generated += 1;
+                    if temp <= 0.0 {
+                        sample_argmax(&state.logits)
+                    } else {
+                        sample_top_p(&mut state.logits, temp, top_p, &mut rng_state)
+                    }
+                };
+
+                if pos + 1 >= prompt_tokens.len() {
+                    if tok.is_stop_token(next_token) {
+                        break;
+                    }
+                    let piece = tok.decode_piece(next_token, prev_token);
+                    print!("{}", piece);
+                    let _ = io::stdout().flush();
+                }
+
+                prev_token = Some(token);
+                token = next_token;
+            }
+
+            println!("\n--------------------------------------------------");
+            let decode_secs = decode_start.map(|t| t.elapsed().as_secs_f64()).unwrap_or(0.0);
+            if generated > 0 && decode_secs > 0.0 {
+                let tok_per_sec = generated as f64 / decode_secs;
+                let gb_per_sec = (bytes_per_tok as f64 * generated as f64 / 1e9) / decode_secs;
+                println!(
+                    "Prefill:    {} tokens in {:.2} s ({:.2} tok/s)",
+                    prompt_tokens.len(),
+                    prefill_time,
+                    prompt_tokens.len() as f64 / prefill_time.max(1e-6)
+                );
+                println!(
+                    "Decode:     {} tokens in {:.2} s ({:.2} tok/s | {:.2} GB/s effective active)",
+                    generated, decode_secs, tok_per_sec, gb_per_sec
+                );
+
+                if decode_moe_stats.total_expert_lookups > 0 {
+                    let ms = &decode_moe_stats;
+                    println!("--- MoE Hot-Expert Cache & NVMe Telemetry (Decode Phase) ---");
+                    if ms.ram_cache_hits > 0 {
+                        println!(
+                            "3-Tier Hit: {} total | Tier1 VRAM {} ({:.1}%) | Tier2 RAM {} | Tier3 NVMe {} | Total Hit {:.1}%",
+                            ms.total_expert_lookups,
+                            ms.cache_hits,
+                            ms.vram_hit_rate_pct(),
+                            ms.ram_cache_hits,
+                            ms.cache_misses,
+                            ms.hit_rate_pct()
+                        );
+                    } else {
+                        println!(
+                            "Lookups:    {} total | {} HITS ({:.1}% hit rate!) | {} misses | {} evictions",
+                            ms.total_expert_lookups,
+                            ms.cache_hits,
+                            ms.hit_rate_pct(),
+                            ms.cache_misses,
+                            ms.evictions
+                        );
+                    }
+                    println!(
+                        "SSD Saved:  {:.2} GB served from cache | {:.2} GB read from SSD ({:.2} GB/s)",
+                        ms.bytes_saved_by_cache as f64 / 1e9,
+                        ms.bytes_read_from_ssd as f64 / 1e9,
+                        ms.ssd_gb_per_sec()
+                    );
+                    println!(
+                        "Time Split: {:.2} s SSD I/O | {:.2} s CPU Wait | {:.2} s Expert Compute ({:.1}% I/O hidden!)",
+                        ms.total_ssd_io_secs,
+                        ms.total_cpu_wait_secs,
+                        ms.total_expert_compute_secs,
+                        ms.io_hidden_pct()
+                    );
+                } else if decode_stats.layers_streamed > 0 {
+                    let n = decode_stats.layers_streamed as f64;
+                    println!("--- Async NVMe Streamer Telemetry (Decode Phase) ---");
+                    println!(
+                        "SSD Read:   {:.2} GB total | {:.2} GB/s raw read speed ({:.2} ms/layer)",
+                        decode_stats.total_bytes_read as f64 / 1e9,
+                        decode_stats.ssd_gb_per_sec(),
+                        (decode_stats.total_io_secs / n) * 1000.0
+                    );
+                    println!(
+                        "Compute:    {:.2} ms/layer avg | CPU Wait/Stall: {:.2} ms/layer avg",
+                        (decode_stats.total_compute_secs / n) * 1000.0,
+                        (decode_stats.total_wait_secs / n) * 1000.0
+                    );
+                    println!(
+                        "Overlap:    {:.1}% of disk I/O time hidden behind compute!",
+                        decode_stats.io_hidden_pct()
+                    );
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,5 @@
+# Compile for *this* CPU (i7-4790K => AVX2 + FMA). Lets LLVM auto-vectorize our
+# dot-product loops into 256-bit SIMD instructions. The resulting binary will
+# not run on CPUs without AVX2 - fine for a personal build.
+[build]
+rustflags = ["-C", "target-cpu=native"]
