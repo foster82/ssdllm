@@ -156,9 +156,6 @@ impl GpuEngine {
         n_gpu_layers: usize,
         offload_output_head: bool,
     ) -> Result<Self, String> {
-        let cfg = &model.config;
-        let n_gpu_layers = n_gpu_layers.min(cfg.n_layers);
-
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
             backends: wgpu::Backends::PRIMARY, // Vulkan (Win/Linux), DX12 (Win), Metal (macOS)
             ..Default::default()
@@ -185,6 +182,40 @@ impl GpuEngine {
             None,
         ))
         .map_err(|e| format!("Failed to create GPU device: {e}"))?;
+
+        Self::init_with_device(model, n_gpu_layers, offload_output_head, device, queue, adapter_name, backend_name)
+    }
+
+    /// Creates a second `GpuEngine` (e.g. a tiny Speculative Decoding Draft model)
+    /// sharing this engine's `wgpu::Device` & `wgpu::Queue` — ZERO WDDM GPU context switches!
+    pub fn new_on_shared_device(
+        &self,
+        model: &LlamaModel,
+        n_gpu_layers: usize,
+        offload_output_head: bool,
+    ) -> Result<Self, String> {
+        Self::init_with_device(
+            model,
+            n_gpu_layers,
+            offload_output_head,
+            self.device.clone(),
+            self.queue.clone(),
+            self.adapter_name.clone(),
+            self.backend_name.clone(),
+        )
+    }
+
+    fn init_with_device(
+        model: &LlamaModel,
+        n_gpu_layers: usize,
+        offload_output_head: bool,
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        adapter_name: String,
+        backend_name: String,
+    ) -> Result<Self, String> {
+        let cfg = &model.config;
+        let n_gpu_layers = n_gpu_layers.min(cfg.n_layers);
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("ssdllm-shaders"),

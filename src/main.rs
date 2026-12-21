@@ -829,17 +829,17 @@ fn main() {
                 });
                 let draft_model = LlamaModel::from_gguf(&draft_gguf, 2048).expect("Failed to load draft model");
                 let mut draft_state = RunState::new(&draft_model.config);
-                let draft_gpu = GpuEngine::new(&draft_model, draft_model.config.n_layers, true)
+                let g = gpu.as_ref().unwrap();
+                let draft_gpu = g
+                    .new_on_shared_device(&draft_model, draft_model.config.n_layers, true)
                     .expect("Failed to initialize draft GPU engine");
                 println!(
-                    "Speculative: Draft {} ({:.2} GB VRAM, k={}) loaded in {:.0} ms",
+                    "Speculative: Draft {} ({:.2} GB VRAM, shared GPU device, k={}) loaded in {:.0} ms",
                     dpath,
                     draft_gpu.vram_bytes as f64 / 1e9,
                     draft_k,
                     t_draft_load.elapsed().as_secs_f64() * 1000.0
                 );
-
-                let g = gpu.as_ref().unwrap();
                 // 1. Batched prefill BOTH target & draft models on `prompt_tokens[0..N-1]`
                 let n_pre = prompt_tokens.len().saturating_sub(1);
                 let mut pos = 0usize;
