@@ -1055,9 +1055,10 @@ impl GpuMoeEngine {
             }
 
             // 2. Promote Tier 2 RAM hits -> VRAM and apply to ALL their tokens!
+            // (vram_hits already ran above, so no active slot is overwritten)
             for (key, tok_list) in ram_hits {
                 let t_up = Instant::now();
-                let slot_idx = self.alloc_vram_slot(key, stats);
+                let slot_idx = self.alloc_vram_slot(key, &[], stats);
                 self.tick += 1;
                 if let Some(re) = self.ram_cache.get_mut(&key) {
                     re.last_used = self.tick;
@@ -1084,7 +1085,7 @@ impl GpuMoeEngine {
                     stats.total_cpu_wait_secs += wait_secs;
 
                     let t_up = Instant::now();
-                    let sidx = self.alloc_vram_slot(msg.key, stats);
+                    let sidx = self.alloc_vram_slot(msg.key, &[], stats);
                     self.upload_soa_and_cache_in_ram(
                         msg.key,
                         sidx,
@@ -1098,7 +1099,7 @@ impl GpuMoeEngine {
                 } else {
                     let (key, _w, exp) = self.nvme_loader.recv_miss(stats);
                     let t_up = Instant::now();
-                    let sidx = self.alloc_vram_slot(key, stats);
+                    let sidx = self.alloc_vram_slot(key, &[], stats);
                     self.upload_and_cache_in_ram(key, sidx, &exp);
                     stats.total_expert_compute_secs += t_up.elapsed().as_secs_f64();
                     (key, sidx)
@@ -1427,11 +1428,12 @@ impl GpuMoeEngine {
                 }
             }
 
-            // Promote Tier 2 RAM hits straight to VRAM slots (frequency-aware LFU-LRU
-            // eviction keeps hot experts pinned in VRAM while running all experts on GPU!)
+            // Promote Tier 2 RAM hits straight to VRAM slots — pinning all already-selected
+            // `ready_slots` so LFU-LRU eviction NEVER overwrites an expert needed by this layer!
             for (key, weight) in ram_promote {
                 let t_up = Instant::now();
-                let slot_idx = self.alloc_vram_slot(key, stats);
+                let pinned: Vec<usize> = ready_slots.iter().map(|&(s, _)| s).collect();
+                let slot_idx = self.alloc_vram_slot(key, &pinned, stats);
                 self.tick += 1;
                 if let Some(re) = self.ram_cache.get_mut(&key) {
                     re.last_used = self.tick;
@@ -1487,7 +1489,7 @@ impl GpuMoeEngine {
                         stats.total_cpu_wait_secs += wait_secs;
 
                         let t_up = Instant::now();
-                        let sidx = self.alloc_vram_slot(msg.key, stats);
+                        let sidx = self.alloc_vram_slot(msg.key, &[], stats);
                         self.upload_soa_and_cache_in_ram(
                             msg.key,
                             sidx,
@@ -1501,7 +1503,7 @@ impl GpuMoeEngine {
                     } else {
                         let (key, weight, exp) = self.nvme_loader.recv_miss(stats);
                         let t_up = Instant::now();
-                        let sidx = self.alloc_vram_slot(key, stats);
+                        let sidx = self.alloc_vram_slot(key, &[], stats);
                         self.upload_and_cache_in_ram(key, sidx, &exp);
                         stats.total_expert_compute_secs += t_up.elapsed().as_secs_f64();
                         (key, weight, sidx)
@@ -1622,10 +1624,9 @@ impl GpuMoeEngine {
         pass.dispatch_workgroups(dim_groups, 1, 1);
     }
 
-    /// Allocates a VRAM slot for `key`. If `allow_evict_hot` is false (cold one-off
-    /// expert), reuses the single coldest slot without polluting hot experts' timestamps;
-    /// otherwise evicts the lowest `(freq, last_used)` slot.
-    fn alloc_vram_slot(&mut self, key: ExpertKey, stats: &mut MoeStats) -> usize {
+    /// Allocates a VRAM slot for `key`, evicting the lowest `(freq, last_used)` slot
+    /// while NEVER evicting any slot in `pinned` (slots still pending GPU execution!).
+    fn alloc_vram_slot(&mut self, key: ExpertKey, pinned: &[usize], stats: &mut MoeStats) -> usize {
         self.tick += 1;
         if let Some((idx, _)) = self.slots.iter().enumerate().find(|(_, s)| s.owner.is_none()) {
             self.slots[idx].owner = Some(key);
@@ -1637,6 +1638,7 @@ impl GpuMoeEngine {
             .slots
             .iter()
             .enumerate()
+            .filter(|(idx, _)| !pinned.contains(idx))
             .min_by_key(|(_, s)| {
                 let f = s
                     .owner

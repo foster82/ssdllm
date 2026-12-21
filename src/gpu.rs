@@ -17,7 +17,7 @@ use std::borrow::Cow;
 use wgpu::util::DeviceExt;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(non_camel_case_types)]
+#[allow(non_camel_case_types, dead_code)]
 enum QuantPipe {
     Q8_0,
     Q4_0,

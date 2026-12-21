@@ -1,6 +1,6 @@
 [package]
 name = "ssdllm"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2021"
 description = "A from-scratch LLM inference engine built for learning, aiming at SSD-streamed inference of models bigger than RAM/VRAM."
 license = "MIT"
