@@ -150,7 +150,7 @@ impl GpuEngine {
         let n_gpu_layers = n_gpu_layers.min(cfg.n_layers);
 
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::VULKAN | wgpu::Backends::DX12,
+            backends: wgpu::Backends::PRIMARY, // Vulkan (Win/Linux), DX12 (Win), Metal (macOS)
             ..Default::default()
         });
 

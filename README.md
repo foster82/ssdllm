@@ -1,8 +1,14 @@
 # ssdllm
 
-A from-scratch, zero-framework LLM inference engine in **Rust + WGSL (Vulkan/DX12)** built around **3-tier memory (`VRAM -> RAM -> NVMe SSD`)** and **Mixture-of-Experts (MoE) SSD streaming**.
+A from-scratch, zero-framework LLM inference engine in **Rust + WGSL (Vulkan / DX12 / Metal)** built around **3-tier memory (`VRAM -> RAM -> NVMe SSD`)** and **Mixture-of-Experts (MoE) SSD streaming**.
 
 Every component — GGUF parser, SentencePiece & GPT-2 BPE tokenizers, quantized CPU/GPU kernels (`Q8_0`, `Q4_0`, `Q4_1`, `Q4_K`, `Q6_K`), ping-pong Direct-I/O NVMe layer streamer, 3-tier MoE hot-expert cache, custom `.ssdexp` contiguous SSD repacker, interactive chat, and OpenAI-compatible HTTP API — is written from scratch with only **4 crates** (`memmap2`, `rayon`, `wgpu`, `pollster`).
+
+## Cross-Platform Hardware Support
+- **GPUs:** NVIDIA, AMD Radeon, Intel Arc/iGPU, and Apple Silicon (`wgpu` compiles WGSL natively to **Vulkan**, **DirectX 12**, and **Metal** — no CUDA Toolkit or ROCm required).
+- **CPUs:** Any x86_64 (AVX2/AVX-512) or ARM64 (NEON / Apple Silicon) CPU.
+- **Direct I/O (`--direct-io`):** Windows (`FILE_FLAG_NO_BUFFERING`), Linux (`O_DIRECT`), and macOS (`F_NOCACHE`).
+- **Auto VRAM Detection:** Queries NVIDIA (`nvidia-smi`), Linux AMD (`amdgpu` sysfs), and macOS unified memory (`sysctl`), or override anytime with `--expert-cache-mb`.
 
 ## Architecture
 

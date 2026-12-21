@@ -26,7 +26,7 @@
 use crate::gguf::{GgmlType, GgufFile};
 use crate::streamer::{AlignedBuffer, SECTOR_SIZE};
 use std::collections::HashMap;
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -232,7 +232,7 @@ impl ExpertCache {
             0
         };
 
-        let file = open_moe_file(model_path.as_ref(), direct_io)?;
+        let file = crate::streamer::open_direct_file(model_path.as_ref(), direct_io, false)?;
         let file_len = file
             .metadata()
             .map_err(|e| format!("Failed to stat MoE model file: {e}"))?
@@ -450,28 +450,6 @@ fn read_aligned_slice(
     let mut out = vec![0u8; len];
     out.copy_from_slice(&dst[head_pad..head_pad + len]);
     (out, total)
-}
-
-fn open_moe_file(path: &Path, direct_io: bool) -> Result<File, String> {
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        const FILE_FLAG_NO_BUFFERING: u32 = 0x2000_0000;
-        if direct_io {
-            opts.custom_flags(FILE_FLAG_NO_BUFFERING);
-        }
-    }
-
-    #[cfg(not(windows))]
-    {
-        let _ = direct_io;
-    }
-
-    opts.open(path)
-        .map_err(|e| format!("Failed to open {} for MoE streaming: {e}", path.display()))
 }
 
 /// Runs the MoE Router: computes `softmax(W_router * x)` and returns the

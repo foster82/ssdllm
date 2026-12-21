@@ -19,7 +19,7 @@ use crate::gguf::{GgmlType, GgufFile};
 use crate::gpu_moe::{pack_quant_into, soa_packed_bytes};
 use crate::moe::ExpertKey;
 use crate::streamer::{AlignedBuffer, SECTOR_SIZE};
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -165,22 +165,7 @@ pub struct PackedExpertReader {
 
 impl PackedExpertReader {
     pub fn open<P: AsRef<Path>>(path: P, direct_io: bool) -> Result<Self, String> {
-        let mut opts = OpenOptions::new();
-        opts.read(true);
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::OpenOptionsExt;
-            const FILE_FLAG_NO_BUFFERING: u32 = 0x2000_0000;
-            if direct_io {
-                opts.custom_flags(FILE_FLAG_NO_BUFFERING);
-            }
-        }
-        #[cfg(not(windows))]
-        let _ = direct_io;
-
-        let mut file = opts
-            .open(path.as_ref())
-            .map_err(|e| format!("Failed to open {}: {e}", path.as_ref().display()))?;
+        let mut file = crate::streamer::open_direct_file(path.as_ref(), direct_io, false)?;
 
         let mut hdr_buf = AlignedBuffer::new(SECTOR_SIZE);
         file.read_exact(hdr_buf.as_mut_slice())

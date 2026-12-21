@@ -364,7 +364,7 @@ impl LayerStreamer {
         }
 
         // Open the model file for the background I/O thread.
-        let file = open_streaming_file(model_path.as_ref(), direct_io)?;
+        let file = open_direct_file(model_path.as_ref(), direct_io, true)?;
         let file_len = file
             .metadata()
             .map_err(|e| format!("Failed to stat model file: {e}"))?
@@ -438,9 +438,11 @@ impl Drop for LayerStreamer {
     }
 }
 
-/// Opens the model file, optionally with Windows `FILE_FLAG_NO_BUFFERING` to
-/// bypass the OS page cache and read straight from the NVMe SSD.
-fn open_streaming_file(path: &Path, direct_io: bool) -> Result<File, String> {
+/// Opens a file with optional cross-platform unbuffered Direct I/O:
+/// - **Windows:** `FILE_FLAG_NO_BUFFERING` (plus optional `FILE_FLAG_SEQUENTIAL_SCAN`)
+/// - **Linux:** `O_DIRECT` (architecture-aware: `0x4000` on x86_64, `0x10000` on ARM64; falls back cleanly on `tmpfs`)
+/// - **macOS:** `fcntl(fd, F_NOCACHE, 1)`
+pub fn open_direct_file(path: &Path, direct_io: bool, sequential: bool) -> Result<File, String> {
     let mut opts = OpenOptions::new();
     opts.read(true);
 
@@ -449,20 +451,64 @@ fn open_streaming_file(path: &Path, direct_io: bool) -> Result<File, String> {
         use std::os::windows::fs::OpenOptionsExt;
         const FILE_FLAG_NO_BUFFERING: u32 = 0x2000_0000;
         const FILE_FLAG_SEQUENTIAL_SCAN: u32 = 0x0800_0000;
+        let mut flags = 0u32;
         if direct_io {
-            opts.custom_flags(FILE_FLAG_NO_BUFFERING | FILE_FLAG_SEQUENTIAL_SCAN);
-        } else {
-            opts.custom_flags(FILE_FLAG_SEQUENTIAL_SCAN);
+            flags |= FILE_FLAG_NO_BUFFERING;
         }
+        if sequential {
+            flags |= FILE_FLAG_SEQUENTIAL_SCAN;
+        }
+        if flags != 0 {
+            opts.custom_flags(flags);
+        }
+        opts.open(path)
+            .map_err(|e| format!("Failed to open {} for streaming: {e}", path.display()))
     }
 
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
     {
-        let _ = direct_io;
+        let _ = sequential;
+        if direct_io {
+            use std::os::unix::fs::OpenOptionsExt;
+            #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
+            const O_DIRECT: i32 = 0x10000;
+            #[cfg(not(any(target_arch = "aarch64", target_arch = "arm")))]
+            const O_DIRECT: i32 = 0x4000;
+            let mut direct_opts = OpenOptions::new();
+            direct_opts.read(true).custom_flags(O_DIRECT);
+            if let Ok(f) = direct_opts.open(path) {
+                return Ok(f);
+            }
+        }
+        opts.open(path)
+            .map_err(|e| format!("Failed to open {} for streaming: {e}", path.display()))
     }
 
-    opts.open(path)
-        .map_err(|e| format!("Failed to open {} for streaming: {e}", path.display()))
+    #[cfg(target_os = "macos")]
+    {
+        let _ = sequential;
+        let file = opts
+            .open(path)
+            .map_err(|e| format!("Failed to open {} for streaming: {e}", path.display()))?;
+        if direct_io {
+            use std::os::unix::io::AsRawFd;
+            extern "C" {
+                fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+            }
+            const F_NOCACHE: i32 = 48;
+            unsafe {
+                let _ = fcntl(file.as_raw_fd(), F_NOCACHE, 1i32);
+            }
+        }
+        Ok(file)
+    }
+
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (direct_io, sequential);
+        opts.open(path)
+            .map_err(|e| format!("Failed to open {} for streaming: {e}", path.display()))
+    }
 }
 
 /// The background I/O thread loop: receives `(layer_idx, buf)`, seeks to the

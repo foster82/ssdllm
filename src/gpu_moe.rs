@@ -187,7 +187,7 @@ impl GpuMoeEngine {
 
         // 1. Initialize wgpu on GTX 1060 (Vulkan / DX12).
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::VULKAN | wgpu::Backends::DX12,
+            backends: wgpu::Backends::PRIMARY, // Vulkan (Win/Linux), DX12 (Win), Metal (macOS)
             ..Default::default()
         });
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
@@ -1729,19 +1729,62 @@ fn readback_staging<F: FnOnce(&[u8])>(device: &wgpu::Device, staging: &wgpu::Buf
     staging.unmap();
 }
 
-/// Queries currently free GPU VRAM (via `nvidia-smi` after fixed buffers are
-/// already allocated) and reserves 700 MB for Windows WDDM desktop + driver
-/// headroom so VRAM buffers never spill into Shared System RAM over PCIe.
+/// Queries currently free GPU VRAM across NVIDIA (`nvidia-smi`), Linux AMD
+/// (`amdgpu` sysfs), and macOS Apple Silicon (unified memory `sysctl`), reserving
+/// safety headroom so the OS never spills VRAM buffers over PCIe.
 fn detect_safe_vram_cache_mb(fixed_vram_bytes: usize) -> usize {
-    let fallback_free = 4200usize.saturating_sub(fixed_vram_bytes / (1024 * 1024));
-    let free_mb = std::process::Command::new("nvidia-smi")
+    let fixed_mb = fixed_vram_bytes / (1024 * 1024);
+
+    // 1. NVIDIA (Windows / Linux) via `nvidia-smi` (reports free VRAM *after* fixed allocs)
+    if let Some(free_mb) = std::process::Command::new("nvidia-smi")
         .args(["--query-gpu=memory.free", "--format=csv,noheader,nounits"])
         .output()
         .ok()
         .and_then(|o| String::from_utf8(o.stdout).ok())
         .and_then(|s| s.lines().next()?.trim().parse::<usize>().ok())
-        .unwrap_or(fallback_free);
-    free_mb.saturating_sub(700).max(256)
+    {
+        return free_mb.saturating_sub(700).max(256);
+    }
+
+    // 2. Linux AMD (`amdgpu` sysfs)
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(entries) = std::fs::read_dir("/sys/class/drm") {
+            for entry in entries.flatten() {
+                let dev = entry.path().join("device");
+                let total = std::fs::read_to_string(dev.join("mem_info_vram_total"))
+                    .ok()
+                    .and_then(|s| s.trim().parse::<usize>().ok());
+                let used = std::fs::read_to_string(dev.join("mem_info_vram_used"))
+                    .ok()
+                    .and_then(|s| s.trim().parse::<usize>().ok());
+                if let (Some(t), Some(u)) = (total, used) {
+                    let free_mb = t.saturating_sub(u) / (1024 * 1024);
+                    if free_mb > 512 {
+                        return free_mb.saturating_sub(512).max(256);
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. macOS Apple Silicon unified memory (use up to ~60% of total RAM minus fixed allocs)
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(total_bytes) = std::process::Command::new("sysctl")
+            .args(["-n", "hw.memsize"])
+            .output()
+            .ok()
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .and_then(|s| s.trim().parse::<usize>().ok())
+        {
+            let budget_mb = (total_bytes / (1024 * 1024)) * 60 / 100;
+            return budget_mb.saturating_sub(fixed_mb).max(256);
+        }
+    }
+
+    // 4. Safe fallback for Intel/other GPUs (override anytime with `--expert-cache-mb`)
+    4200usize.saturating_sub(fixed_mb).max(256)
 }
 
 #[inline]
