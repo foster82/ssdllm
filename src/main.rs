@@ -18,7 +18,7 @@ mod streamer;
 mod tokenizer;
 
 use gguf::GgufFile;
-use gpu::GpuEngine;
+use gpu::{GpuEngine, MAX_PREFILL_BATCH};
 use gpu_moe::GpuMoeEngine;
 use model::{sample_argmax, sample_top_p, LlamaModel, RunState};
 use moe::{CachePolicy, ExpertCache, MoeStats};
@@ -316,21 +316,35 @@ fn main() {
             cfg.vocab_size
         );
         if let Some(ref gm) = gpu_moe {
-            println!(
-                "GPU MoE:    {} ({}) | Fixed {:.2} GB{} | Tier 1 VRAM {:.2} GB ({}/{} exp) | Tier 2 RAM {} MB ({} exp) | {}{} | init {:.0} ms",
-                gm.adapter_name,
-                gm.backend_name,
-                gm.fixed_vram_bytes as f64 / 1e9,
-                if gm.has_gpu_output_head { " + Q6_K head" } else { "" },
-                gm.cache_vram_bytes as f64 / 1e9,
-                gm.max_vram_experts,
-                gm.total_experts_in_model,
-                ram_expert_cache_mb,
-                gm.max_ram_experts,
-                if direct_io { "Tier 3 DIRECT NVMe" } else { "Tier 3 OS-buffered SSD" },
-                if gm.using_ssd_pack { " (.ssdexp 1-read!)" } else { "" },
-                load_ms
-            );
+            if gm.is_static_full_vram {
+                println!(
+                    "GPU MoE:    {} ({}) | Fixed {:.2} GB{} | ALL {}/{} experts in VRAM ({:.2} GB, STATIC 1-SUBMIT!) | init {:.0} ms",
+                    gm.adapter_name,
+                    gm.backend_name,
+                    gm.fixed_vram_bytes as f64 / 1e9,
+                    if gm.has_gpu_output_head { " + Q6_K head" } else { "" },
+                    gm.max_vram_experts,
+                    gm.total_experts_in_model,
+                    gm.cache_vram_bytes as f64 / 1e9,
+                    load_ms
+                );
+            } else {
+                println!(
+                    "GPU MoE:    {} ({}) | Fixed {:.2} GB{} | Tier 1 VRAM {:.2} GB ({}/{} exp) | Tier 2 RAM {} MB ({} exp) | {}{} | init {:.0} ms",
+                    gm.adapter_name,
+                    gm.backend_name,
+                    gm.fixed_vram_bytes as f64 / 1e9,
+                    if gm.has_gpu_output_head { " + Q6_K head" } else { "" },
+                    gm.cache_vram_bytes as f64 / 1e9,
+                    gm.max_vram_experts,
+                    gm.total_experts_in_model,
+                    ram_expert_cache_mb,
+                    gm.max_ram_experts,
+                    if direct_io { "Tier 3 DIRECT NVMe" } else { "Tier 3 OS-buffered SSD" },
+                    if gm.using_ssd_pack { " (.ssdexp 1-read!)" } else { "" },
+                    load_ms
+                );
+            }
         } else if let Some(ref ec) = expert_cache {
             println!(
                 "MoE Cache:  {} MB {:?} budget ({}/{} experts = {:.1}% of model) | {:.2} MB/expert | {} | init {:.1} ms",
@@ -599,7 +613,33 @@ fn main() {
             let prefill_t0 = Instant::now();
             let total_steps = (prompt_tokens.len() + steps).min(effective_max_seq);
 
-            for pos in 0..total_steps {
+            // Fast Batched GPU Prefill (up to 8 prompt tokens per weight read!)
+            let mut start_pos = 0usize;
+            let n_prefill_batchable = prompt_tokens.len().saturating_sub(1);
+            if !cfg.is_moe()
+                && n_prefill_batchable >= 2
+                && gpu
+                    .as_ref()
+                    .map(|g| g.n_gpu_layers == cfg.n_layers)
+                    .unwrap_or(false)
+            {
+                let g = gpu.as_ref().unwrap();
+                let mut batch_buf = Vec::with_capacity(MAX_PREFILL_BATCH * cfg.dim);
+                while start_pos < n_prefill_batchable {
+                    let bs = (n_prefill_batchable - start_pos).min(MAX_PREFILL_BATCH);
+                    batch_buf.clear();
+                    for k in 0..bs {
+                        model.embed_token_only(prompt_tokens[start_pos + k], &mut state);
+                        batch_buf.extend_from_slice(&state.x);
+                    }
+                    g.prefill_batch(&batch_buf, start_pos, bs);
+                    prev_token = Some(prompt_tokens[start_pos + bs - 1]);
+                    start_pos += bs;
+                }
+                token = prompt_tokens[start_pos];
+            }
+
+            for pos in start_pos..total_steps {
                 let in_decode = pos + 1 >= prompt_tokens.len();
                 let (dstats, mstats) = if in_decode {
                     (&mut decode_stats, &mut decode_moe_stats)

@@ -44,23 +44,34 @@ impl QuantPipe {
     }
 }
 
+/// Maximum prompt tokens processed simultaneously per weight read during GPU prefill.
+pub const MAX_PREFILL_BATCH: usize = 8;
+
 struct QuantBinding {
     bg: wgpu::BindGroup,
+    bg_batch: wgpu::BindGroup,
     pipe: QuantPipe,
 }
 
 struct GpuLayer {
     bg_attn_norm: wgpu::BindGroup,
+    bg_attn_norm_batch: wgpu::BindGroup,
     wq: QuantBinding,
     wk: QuantBinding,
     wv: QuantBinding,
     bg_add_bq: Option<wgpu::BindGroup>,
     bg_add_bk: Option<wgpu::BindGroup>,
     bg_add_bv: Option<wgpu::BindGroup>,
+    bg_add_bq_batch: Option<wgpu::BindGroup>,
+    bg_add_bk_batch: Option<wgpu::BindGroup>,
+    bg_add_bv_batch: Option<wgpu::BindGroup>,
     bg_rope_kv: wgpu::BindGroup,
+    bg_rope_kv_batch: wgpu::BindGroup,
     bg_gqa_attn: wgpu::BindGroup,
+    bg_gqa_attn_batch: wgpu::BindGroup,
     wo: QuantBinding,
     bg_ffn_norm: wgpu::BindGroup,
+    bg_ffn_norm_batch: wgpu::BindGroup,
     w_gate: QuantBinding,
     w_up: QuantBinding,
     w_down: QuantBinding,
@@ -81,11 +92,21 @@ pub struct GpuEngine {
     pipe_q4_0: wgpu::ComputePipeline,
     pipe_q4_1: wgpu::ComputePipeline,
     pipe_q6_k: wgpu::ComputePipeline,
+    pipe_q8_0_batch: wgpu::ComputePipeline,
+    pipe_q4_0_batch: wgpu::ComputePipeline,
+    pipe_q4_1_batch: wgpu::ComputePipeline,
+    pipe_q6_k_batch: wgpu::ComputePipeline,
     pipe_rmsnorm: wgpu::ComputePipeline,
+    pipe_rmsnorm_batch: wgpu::ComputePipeline,
     pipe_rope_kv: wgpu::ComputePipeline,
+    pipe_rope_kv_batch: wgpu::ComputePipeline,
     pipe_gqa_attn: wgpu::ComputePipeline,
+    pipe_gqa_attn_batch: wgpu::ComputePipeline,
     pipe_swiglu: wgpu::ComputePipeline,
+    pipe_swiglu_batch: wgpu::ComputePipeline,
     pipe_vec_add: wgpu::ComputePipeline,
+    pipe_vec_add_batch: wgpu::ComputePipeline,
+    pipe_vec_bias_batch: wgpu::ComputePipeline,
 
     buf_x: wgpu::Buffer,
     u_pos: wgpu::Buffer,
@@ -97,6 +118,9 @@ pub struct GpuEngine {
     bg_add_xb2: wgpu::BindGroup,
     bg_add_xb: wgpu::BindGroup,
     bg_swiglu: wgpu::BindGroup,
+    bg_add_xb2_batch: wgpu::BindGroup,
+    bg_add_xb_batch: wgpu::BindGroup,
+    bg_swiglu_batch: wgpu::BindGroup,
 
     layers: Vec<GpuLayer>,
 
@@ -167,15 +191,29 @@ impl GpuEngine {
         let pipe_q4_0 = make_pipeline("q4_0_matvec");
         let pipe_q4_1 = make_pipeline("q4_1_matvec");
         let pipe_q6_k = make_pipeline("q6_k_matvec");
+        let pipe_q8_0_batch = make_pipeline("q8_0_matmul_batch");
+        let pipe_q4_0_batch = make_pipeline("q4_0_matmul_batch");
+        let pipe_q4_1_batch = make_pipeline("q4_1_matmul_batch");
+        let pipe_q6_k_batch = make_pipeline("q6_k_matmul_batch");
         let pipe_rmsnorm = make_pipeline("rmsnorm");
+        let pipe_rmsnorm_batch = make_pipeline("rmsnorm_batch");
         let pipe_rope_kv = make_pipeline(if cfg.use_neox_rope {
             "rope_neox_and_kv_write"
         } else {
             "rope_and_kv_write"
         });
+        let pipe_rope_kv_batch = make_pipeline(if cfg.use_neox_rope {
+            "rope_neox_batch_and_kv_write"
+        } else {
+            "rope_batch_and_kv_write"
+        });
         let pipe_gqa_attn = make_pipeline("gqa_attention");
+        let pipe_gqa_attn_batch = make_pipeline("gqa_attention_batch");
         let pipe_swiglu = make_pipeline("swiglu");
+        let pipe_swiglu_batch = make_pipeline("swiglu_batch");
         let pipe_vec_add = make_pipeline("vec_add");
+        let pipe_vec_add_batch = make_pipeline("vec_add_batch");
+        let pipe_vec_bias_batch = make_pipeline("vec_add_bias_batch");
 
         let dim = cfg.dim;
         let kv_dim = cfg.kv_dim();
@@ -197,14 +235,15 @@ impl GpuEngine {
             })
         };
 
-        let buf_x = make_f32_buf("x", dim);
-        let buf_xb = make_f32_buf("xb", dim);
-        let buf_xb2 = make_f32_buf("xb2", dim);
-        let buf_q = make_f32_buf("q", dim);
-        let buf_k = make_f32_buf("k", kv_dim);
-        let buf_v = make_f32_buf("v", kv_dim);
-        let buf_hb = make_f32_buf("hb", hidden_dim);
-        let buf_hb2 = make_f32_buf("hb2", hidden_dim);
+        // Allocate scratchpad buffers sized for MAX_PREFILL_BATCH (8 tokens, <1 MB total!)
+        let buf_x = make_f32_buf("x", dim * MAX_PREFILL_BATCH);
+        let buf_xb = make_f32_buf("xb", dim * MAX_PREFILL_BATCH);
+        let buf_xb2 = make_f32_buf("xb2", dim * MAX_PREFILL_BATCH);
+        let buf_q = make_f32_buf("q", dim * MAX_PREFILL_BATCH);
+        let buf_k = make_f32_buf("k", kv_dim * MAX_PREFILL_BATCH);
+        let buf_v = make_f32_buf("v", kv_dim * MAX_PREFILL_BATCH);
+        let buf_hb = make_f32_buf("hb", hidden_dim * MAX_PREFILL_BATCH);
+        let buf_hb2 = make_f32_buf("hb2", hidden_dim * MAX_PREFILL_BATCH);
 
         let stage_x = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("stage_x"),
@@ -247,18 +286,31 @@ impl GpuEngine {
         });
 
         let vec_layout = pipe_vec_add.get_bind_group_layout(0);
+        let vec_batch_layout = pipe_vec_add_batch.get_bind_group_layout(0);
+        let vec_bias_batch_layout = pipe_vec_bias_batch.get_bind_group_layout(0);
         let swiglu_layout = pipe_swiglu.get_bind_group_layout(0);
+        let swiglu_batch_layout = pipe_swiglu_batch.get_bind_group_layout(0);
         let norm_layout = pipe_rmsnorm.get_bind_group_layout(0);
+        let norm_batch_layout = pipe_rmsnorm_batch.get_bind_group_layout(0);
         let l_q8_0 = pipe_q8_0.get_bind_group_layout(0);
         let l_q4_0 = pipe_q4_0.get_bind_group_layout(0);
         let l_q4_1 = pipe_q4_1.get_bind_group_layout(0);
         let l_q6_k = pipe_q6_k.get_bind_group_layout(0);
+        let l_q8_0_b = pipe_q8_0_batch.get_bind_group_layout(0);
+        let l_q4_0_b = pipe_q4_0_batch.get_bind_group_layout(0);
+        let l_q4_1_b = pipe_q4_1_batch.get_bind_group_layout(0);
+        let l_q6_k_b = pipe_q6_k_batch.get_bind_group_layout(0);
         let rope_layout = pipe_rope_kv.get_bind_group_layout(0);
+        let rope_batch_layout = pipe_rope_kv_batch.get_bind_group_layout(0);
         let attn_layout = pipe_gqa_attn.get_bind_group_layout(0);
+        let attn_batch_layout = pipe_gqa_attn_batch.get_bind_group_layout(0);
 
         let bg_add_xb2 = make_vec_bg(&device, &vec_layout, &u_add_dim, &buf_x, &buf_xb2);
         let bg_add_xb = make_vec_bg(&device, &vec_layout, &u_add_dim, &buf_x, &buf_xb);
         let bg_swiglu = make_vec_bg(&device, &swiglu_layout, &u_swiglu, &buf_hb, &buf_hb2);
+        let bg_add_xb2_batch = make_vec_bg(&device, &vec_batch_layout, &u_add_dim, &buf_x, &buf_xb2);
+        let bg_add_xb_batch = make_vec_bg(&device, &vec_batch_layout, &u_add_dim, &buf_x, &buf_xb);
+        let bg_swiglu_batch = make_vec_bg(&device, &swiglu_batch_layout, &u_swiglu, &buf_hb, &buf_hb2);
 
         let mut vram_bytes = 0usize;
         let mut pack_scratch = Vec::new();
@@ -291,8 +343,15 @@ impl GpuEngine {
                 QuantPipe::Q4_1 => &l_q4_1,
                 QuantPipe::Q6_K => &l_q6_k,
             };
+            let layout_b = match pipe {
+                QuantPipe::Q8_0 => &l_q8_0_b,
+                QuantPipe::Q4_0 => &l_q4_0_b,
+                QuantPipe::Q4_1 => &l_q4_1_b,
+                QuantPipe::Q6_K => &l_q6_k_b,
+            };
             let bg = make_4_bg(&device, layout, &u_mv, x_buf, &w_buf, out_buf);
-            Ok(QuantBinding { bg, pipe })
+            let bg_batch = make_5_bg(&device, layout_b, &u_mv, x_buf, &w_buf, out_buf, &u_pos);
+            Ok(QuantBinding { bg, bg_batch, pipe })
         };
 
         // Keep GPU KV cache safely under ~256 MB VRAM
@@ -337,6 +396,20 @@ impl GpuEngine {
                 ],
             });
 
+            let bg_rope_kv_batch = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &rope_batch_layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: u_attn_cfg.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: u_pos.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 2, resource: buf_q.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 3, resource: buf_k.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 4, resource: buf_v.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 5, resource: b_k_cache.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 6, resource: b_v_cache.as_entire_binding() },
+                ],
+            });
+
             let bg_gqa_attn = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: None,
                 layout: &attn_layout,
@@ -350,31 +423,60 @@ impl GpuEngine {
                 ],
             });
 
-            let bg_add_bq = norms.bq.as_ref().map(|b| {
-                let bb = upload_f32_buf(&device, b, &mut vram_bytes);
-                make_vec_bg(&device, &vec_layout, &u_add_dim, &buf_q, &bb)
+            let bg_gqa_attn_batch = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &attn_batch_layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: u_attn_cfg.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: u_pos.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 2, resource: buf_q.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 3, resource: b_k_cache.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 4, resource: b_v_cache.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 5, resource: buf_xb.as_entire_binding() },
+                ],
             });
-            let bg_add_bk = norms.bk.as_ref().map(|b| {
+
+            let mut bg_add_bq = None;
+            let mut bg_add_bq_batch = None;
+            if let Some(ref b) = norms.bq {
                 let bb = upload_f32_buf(&device, b, &mut vram_bytes);
-                make_vec_bg(&device, &vec_layout, &u_add_kv, &buf_k, &bb)
-            });
-            let bg_add_bv = norms.bv.as_ref().map(|b| {
+                bg_add_bq = Some(make_vec_bg(&device, &vec_layout, &u_add_dim, &buf_q, &bb));
+                bg_add_bq_batch = Some(make_vec_bg(&device, &vec_bias_batch_layout, &u_add_dim, &buf_q, &bb));
+            }
+            let mut bg_add_bk = None;
+            let mut bg_add_bk_batch = None;
+            if let Some(ref b) = norms.bk {
                 let bb = upload_f32_buf(&device, b, &mut vram_bytes);
-                make_vec_bg(&device, &vec_layout, &u_add_kv, &buf_v, &bb)
-            });
+                bg_add_bk = Some(make_vec_bg(&device, &vec_layout, &u_add_kv, &buf_k, &bb));
+                bg_add_bk_batch = Some(make_vec_bg(&device, &vec_bias_batch_layout, &u_add_kv, &buf_k, &bb));
+            }
+            let mut bg_add_bv = None;
+            let mut bg_add_bv_batch = None;
+            if let Some(ref b) = norms.bv {
+                let bb = upload_f32_buf(&device, b, &mut vram_bytes);
+                bg_add_bv = Some(make_vec_bg(&device, &vec_layout, &u_add_kv, &buf_v, &bb));
+                bg_add_bv_batch = Some(make_vec_bg(&device, &vec_bias_batch_layout, &u_add_kv, &buf_v, &bb));
+            }
 
             layers.push(GpuLayer {
                 bg_attn_norm: make_4_bg(&device, &norm_layout, &u_norm, &buf_x, &b_anorm, &buf_xb),
+                bg_attn_norm_batch: make_4_bg(&device, &norm_batch_layout, &u_norm, &buf_x, &b_anorm, &buf_xb),
                 wq,
                 wk,
                 wv,
                 bg_add_bq,
                 bg_add_bk,
                 bg_add_bv,
+                bg_add_bq_batch,
+                bg_add_bk_batch,
+                bg_add_bv_batch,
                 bg_rope_kv,
+                bg_rope_kv_batch,
                 bg_gqa_attn,
+                bg_gqa_attn_batch,
                 wo,
                 bg_ffn_norm: make_4_bg(&device, &norm_layout, &u_norm, &buf_x, &b_fnorm, &buf_xb),
+                bg_ffn_norm_batch: make_4_bg(&device, &norm_batch_layout, &u_norm, &buf_x, &b_fnorm, &buf_xb),
                 w_gate,
                 w_up,
                 w_down,
@@ -418,11 +520,21 @@ impl GpuEngine {
             pipe_q4_0,
             pipe_q4_1,
             pipe_q6_k,
+            pipe_q8_0_batch,
+            pipe_q4_0_batch,
+            pipe_q4_1_batch,
+            pipe_q6_k_batch,
             pipe_rmsnorm,
+            pipe_rmsnorm_batch,
             pipe_rope_kv,
+            pipe_rope_kv_batch,
             pipe_gqa_attn,
+            pipe_gqa_attn_batch,
             pipe_swiglu,
+            pipe_swiglu_batch,
             pipe_vec_add,
+            pipe_vec_add_batch,
+            pipe_vec_bias_batch,
             buf_x,
             u_pos,
             buf_logits,
@@ -431,6 +543,9 @@ impl GpuEngine {
             bg_add_xb2,
             bg_add_xb,
             bg_swiglu,
+            bg_add_xb2_batch,
+            bg_add_xb_batch,
+            bg_swiglu_batch,
             layers,
             bg_out_norm,
             out_proj,
@@ -540,6 +655,121 @@ impl GpuEngine {
         }
     }
 
+    fn dispatch_quant_batch<'a>(
+        &'a self,
+        pass: &mut wgpu::ComputePass<'a>,
+        qb: &'a QuantBinding,
+        out_dim: usize,
+    ) {
+        match qb.pipe {
+            QuantPipe::Q8_0 => {
+                pass.set_pipeline(&self.pipe_q8_0_batch);
+                pass.set_bind_group(0, &qb.bg_batch, &[]);
+                pass.dispatch_workgroups(out_dim as u32, 1, 1);
+            }
+            QuantPipe::Q4_0 => {
+                pass.set_pipeline(&self.pipe_q4_0_batch);
+                pass.set_bind_group(0, &qb.bg_batch, &[]);
+                pass.dispatch_workgroups(out_dim as u32, 1, 1);
+            }
+            QuantPipe::Q4_1 => {
+                pass.set_pipeline(&self.pipe_q4_1_batch);
+                pass.set_bind_group(0, &qb.bg_batch, &[]);
+                pass.dispatch_workgroups(out_dim as u32, 1, 1);
+            }
+            QuantPipe::Q6_K => {
+                pass.set_pipeline(&self.pipe_q6_k_batch);
+                pass.set_bind_group(0, &qb.bg_batch, &[]);
+                let gx = out_dim.min(32_768) as u32;
+                let gy = ((out_dim + 32_767) / 32_768) as u32;
+                pass.dispatch_workgroups(gx, gy, 1);
+            }
+        }
+    }
+
+    /// Batched GPU Prefill (up to `MAX_PREFILL_BATCH = 8` tokens per weight read!).
+    /// Reads each quantized weight matrix ONCE from GDDR5 VRAM for all `batch_size`
+    /// prompt tokens simultaneously, populating the VRAM KV cache with causal attention!
+    pub fn prefill_batch(&self, xs: &[f32], start_pos: usize, batch_size: usize) {
+        debug_assert!(batch_size >= 1 && batch_size <= MAX_PREFILL_BATCH);
+        debug_assert_eq!(xs.len(), batch_size * self.dim);
+
+        self.queue.write_buffer(&self.buf_x, 0, f32_as_bytes(xs));
+        self.queue.write_buffer(
+            &self.u_pos,
+            0,
+            u32_as_bytes(&[start_pos as u32, batch_size as u32, 0, 0]),
+        );
+
+        let bs = batch_size as u32;
+        let rope_groups = (((self.dim / 2) + 255) / 256) as u32;
+        let dim_groups = ((self.dim + 255) / 256) as u32;
+        let kv_groups = ((self.kv_dim + 255) / 256) as u32;
+        let hid_groups = ((self.hidden_dim + 255) / 256) as u32;
+
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = enc.begin_compute_pass(&Default::default());
+            for layer in &self.layers {
+                pass.set_pipeline(&self.pipe_rmsnorm_batch);
+                pass.set_bind_group(0, &layer.bg_attn_norm_batch, &[]);
+                pass.dispatch_workgroups(bs, 1, 1);
+
+                self.dispatch_quant_batch(&mut pass, &layer.wq, self.dim);
+                self.dispatch_quant_batch(&mut pass, &layer.wk, self.kv_dim);
+                self.dispatch_quant_batch(&mut pass, &layer.wv, self.kv_dim);
+
+                if let Some(ref bg) = layer.bg_add_bq_batch {
+                    pass.set_pipeline(&self.pipe_vec_bias_batch);
+                    pass.set_bind_group(0, bg, &[]);
+                    pass.dispatch_workgroups(dim_groups, bs, 1);
+                }
+                if let Some(ref bg) = layer.bg_add_bk_batch {
+                    pass.set_pipeline(&self.pipe_vec_bias_batch);
+                    pass.set_bind_group(0, bg, &[]);
+                    pass.dispatch_workgroups(kv_groups, bs, 1);
+                }
+                if let Some(ref bg) = layer.bg_add_bv_batch {
+                    pass.set_pipeline(&self.pipe_vec_bias_batch);
+                    pass.set_bind_group(0, bg, &[]);
+                    pass.dispatch_workgroups(kv_groups, bs, 1);
+                }
+
+                pass.set_pipeline(&self.pipe_rope_kv_batch);
+                pass.set_bind_group(0, &layer.bg_rope_kv_batch, &[]);
+                pass.dispatch_workgroups(rope_groups, bs, 1);
+
+                pass.set_pipeline(&self.pipe_gqa_attn_batch);
+                pass.set_bind_group(0, &layer.bg_gqa_attn_batch, &[]);
+                pass.dispatch_workgroups(self.n_heads as u32, bs, 1);
+
+                self.dispatch_quant_batch(&mut pass, &layer.wo, self.dim);
+
+                pass.set_pipeline(&self.pipe_vec_add_batch);
+                pass.set_bind_group(0, &self.bg_add_xb2_batch, &[]);
+                pass.dispatch_workgroups(dim_groups, bs, 1);
+
+                pass.set_pipeline(&self.pipe_rmsnorm_batch);
+                pass.set_bind_group(0, &layer.bg_ffn_norm_batch, &[]);
+                pass.dispatch_workgroups(bs, 1, 1);
+
+                self.dispatch_quant_batch(&mut pass, &layer.w_gate, self.hidden_dim);
+                self.dispatch_quant_batch(&mut pass, &layer.w_up, self.hidden_dim);
+
+                pass.set_pipeline(&self.pipe_swiglu_batch);
+                pass.set_bind_group(0, &self.bg_swiglu_batch, &[]);
+                pass.dispatch_workgroups(hid_groups, bs, 1);
+
+                self.dispatch_quant_batch(&mut pass, &layer.w_down, self.dim);
+
+                pass.set_pipeline(&self.pipe_vec_add_batch);
+                pass.set_bind_group(0, &self.bg_add_xb_batch, &[]);
+                pass.dispatch_workgroups(dim_groups, bs, 1);
+            }
+        }
+        self.queue.submit(Some(enc.finish()));
+    }
+
     /// Fast Zero-Readback Prefill for prompt tokens `0..N-2` when ALL layers are
     /// on GPU! Skips the expensive `output.weight` head AND skips waiting for a
     /// CPU readback — pipelining prompt tokens back-to-back on the GPU!
@@ -636,6 +866,28 @@ fn make_4_bg(
             wgpu::BindGroupEntry { binding: 1, resource: b1.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 2, resource: b2.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 3, resource: b3.as_entire_binding() },
+        ],
+    })
+}
+
+fn make_5_bg(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    b0: &wgpu::Buffer,
+    b1: &wgpu::Buffer,
+    b2: &wgpu::Buffer,
+    b3: &wgpu::Buffer,
+    b4: &wgpu::Buffer,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: None,
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry { binding: 0, resource: b0.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 1, resource: b1.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 2, resource: b2.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 3, resource: b3.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 4, resource: b4.as_entire_binding() },
         ],
     })
 }

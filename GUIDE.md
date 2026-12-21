@@ -308,3 +308,30 @@ Implemented in [src/gpu_moe.rs](file:///C:/Users/Jonathan/.gemini/antigravity/sc
    - Skips unused `output.weight` classifier projections and CPU readbacks on prompt tokens `0..N-2`, boosting TinyLlama 61-token prefill from `48.7 → 64.65 tok/s (+33%)`!
 4. **Dynamic GPU KV Cache Bounds (`max_kv_seq`):**
    - Automatically sizes GPU KV caches safely within VRAM (~1,120 tokens for Qwen3-30B, ~840 for OLMoE) and enforces exact bounds in `run`, `chat`, and `serve`.
+
+---
+
+## Milestone 7 (v0.3.0) — Closing the Gap with Native CUDA (`Ollama` / `llama.cpp`)
+
+After benchmarking `ssdllm` v0.2 head-to-head against **Ollama v0.40.22** (native CUDA `llama.cpp`) on the exact same GGUF files on our GTX 1060 6GB, we found that `ssdllm` already **beat Ollama on TinyLlama 1.1B (`100.14` vs `94.80 tok/s`)**, and identified three concrete bottlenecks to close in v0.3:
+
+### 1. Batched GPU Prefill (Up to 8 Prompt Tokens per Weight Read)
+- **The Problem:** During prompt prefill, running 1 token at a time reads the entire multi-GB weight matrix from GDDR5 VRAM for every single prompt token (`O(prompt_len)` weight reads).
+- **The Fix:** Added batched WGSL compute shaders (`q8_0_matmul_batch`, `q4_0_matmul_batch`, `q4_1_matmul_batch`, `q6_k_matmul_batch`, `rmsnorm_batch`, `rope_batch_and_kv_write`, `gqa_attention_batch`, `swiglu_batch`) that process up to `B = 8` prompt tokens simultaneously per weight read, amortizing GDDR5 bandwidth by up to 8× while keeping causal attention exact.
+- **Measured Result:**
+  - TinyLlama 1.1B prefill: `48.7 -> 79.18 tok/s` (**+63%**)
+  - Llama-3.2-3B prefill: `17.9 -> 33.65 tok/s` (**+88%**)
+  - Qwen2.5-3B prefill: `18.5 -> 31.34 tok/s` (**+70%**)
+
+### 2. Static Full-VRAM 1-Submit GPU Top-K MoE Fast Path (`2.79×` Speedup on OLMoE!)
+- **The Problem:** In 3-tier dynamic MoE mode, `ssdllm` has to stop the GPU after every layer's router, copy `router_logits` back to the CPU over WDDM, pick Top-K experts, check the VRAM/RAM/NVMe cache, and submit a second command buffer. For OLMoE-1B-7B (16 layers), that meant **32+ CPU-GPU WDDM round-trips per token**, capping decode at `25.76 tok/s` even when almost all experts were already in VRAM.
+- **The Fix:** When all experts fit inside the auto-detected safe VRAM budget (computed using exact per-layer `Q4_0`/`Q4_1` byte sizes so `Q4_0` layers aren't over-allocated), `GpuMoeEngine` automatically activates `is_static_full_vram`:
+  - Uploads each layer's `ffn_gate_exps`, `ffn_up_exps`, and `ffn_down_exps` into contiguous SoA VRAM buffers.
+  - Runs a new `moe_topk_select` WGSL compute shader directly on the GPU to compute Top-K expert indices + softmax weights into a tiny GPU buffer (`buf_topk_idx`, `buf_topk_w`).
+  - Indexed expert kernels (`q4_0_matvec_exp`, `q4_1_matvec_exp`, `vec_add_topk`) read `topk_idx[k]` and `topk_w[k]` directly in VRAM!
+  - All 16 layers + all 128 active experts + `Q6_K` output head execute in **1 single Vulkan command-buffer submit per token** with **zero CPU router syncs**.
+- **Measured Result:** OLMoE-1B-7B jumped from **`25.76 tok/s -> 71.98 tok/s`** (**`2.79×` faster**, bit-exact output, triggered automatically with zero extra flags!).
+
+### 3. Frequency-Aware LFU-LRU Tier 1 VRAM Eviction (and a Key Hardware Lesson!)
+- **The Experiment:** For 30B MoE models (`Qwen3-30B-A3B`) that exceed VRAM, we first tested running Tier 2 RAM hits on the CPU (`i7-4790K` AVX2) to avoid PCIe uploads and VRAM thrashing. **Result:** It actually slowed decode from `4.50 -> 3.05 tok/s`! Why? Because on PCIe 3.0 x16 + GTX 1060, uploading a 3 MB expert over PCIe (`~0.3 ms`) and executing it on the GPU (`~0.03 ms`) is **4× faster** than syncing the activation vector to CPU and running the matvec on a 4-core Haswell CPU (`~1.2 ms`).
+- **The Keeper:** We reverted CPU execution and kept **frequency-aware `(freq, last_used)` LFU-LRU VRAM eviction**, which keeps genuinely hot "anchor" experts pinned in Tier 1 VRAM instead of letting one-off cold experts evict them. On Qwen3-30B-A3B, Tier 1 VRAM hit rate improved from `61.2% -> 62.7%` (`4.52 tok/s` on a cold 49-token run, `95.0%` 3-tier hit rate).

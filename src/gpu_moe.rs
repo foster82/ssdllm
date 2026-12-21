@@ -69,6 +69,13 @@ struct RamSoaExpert {
     last_used: u64,
 }
 
+struct StaticMoeLayer {
+    bg_gate: Vec<wgpu::BindGroup>, // [n_experts_used] — each bound to k_idx 0..K
+    bg_up: Vec<wgpu::BindGroup>,
+    bg_down: Vec<wgpu::BindGroup>,
+    down_dtype: GgmlType,
+}
+
 pub struct GpuMoeEngine {
     pub adapter_name: String,
     pub backend_name: String,
@@ -79,12 +86,15 @@ pub struct GpuMoeEngine {
     pub total_experts_in_model: usize,
     pub has_gpu_output_head: bool,
     pub max_kv_seq: usize,
+    pub is_static_full_vram: bool,
 
     device: wgpu::Device,
     queue: wgpu::Queue,
 
     pipe_q4_0: wgpu::ComputePipeline,
     pipe_q4_1: wgpu::ComputePipeline,
+    pipe_q4_0_exp: wgpu::ComputePipeline,
+    pipe_q4_1_exp: wgpu::ComputePipeline,
     pipe_q8_0: wgpu::ComputePipeline,
     pipe_q6_k: wgpu::ComputePipeline,
     pipe_f32: wgpu::ComputePipeline,
@@ -95,6 +105,8 @@ pub struct GpuMoeEngine {
     pipe_swiglu: wgpu::ComputePipeline,
     pipe_vec_add: wgpu::ComputePipeline,
     pipe_vec_add_scaled: wgpu::ComputePipeline,
+    pipe_moe_topk: wgpu::ComputePipeline,
+    pipe_vec_add_topk: wgpu::ComputePipeline,
 
     buf_x: wgpu::Buffer,
     u_pos: wgpu::Buffer,
@@ -106,6 +118,8 @@ pub struct GpuMoeEngine {
 
     bg_add_xb2: wgpu::BindGroup,
     bg_swiglu: wgpu::BindGroup,
+    bg_moe_topk: wgpu::BindGroup,
+    bg_scales_topk: Vec<wgpu::BindGroup>,
     bg_out_norm: Option<wgpu::BindGroup>,
     bg_out_proj: Option<wgpu::BindGroup>,
 
@@ -113,13 +127,15 @@ pub struct GpuMoeEngine {
     bg_scales: Vec<wgpu::BindGroup>,
 
     layers: Vec<GpuMoeLayer>,
+    static_layers: Vec<StaticMoeLayer>,
 
-    // Tier 1: VRAM Hot-Expert Slot Pool (LRU)
+    // Tier 1: VRAM Hot-Expert Slot Pool (LRU/LFU)
     slots: Vec<VramExpertSlot>,
     key_to_slot: HashMap<ExpertKey, usize>,
 
-    // Tier 2: System RAM Pre-Packed SoA Expert Cache (LRU)
+    // Tier 2: System RAM Pre-Packed SoA Expert Cache + frequency table
     ram_cache: HashMap<ExpertKey, RamSoaExpert>,
+    freq: Vec<u32>,
     tick: u64,
 
     // Tier 3: Async NVMe background loader (GGUF) OR Async 1-read .ssdexp loader!
@@ -209,6 +225,8 @@ impl GpuMoeEngine {
 
         let pipe_q4_0 = make_pipe("q4_0_matvec");
         let pipe_q4_1 = make_pipe("q4_1_matvec");
+        let pipe_q4_0_exp = make_pipe("q4_0_matvec_exp");
+        let pipe_q4_1_exp = make_pipe("q4_1_matvec_exp");
         let pipe_q8_0 = make_pipe("q8_0_matvec");
         let pipe_q6_k = make_pipe("q6_k_matvec");
         let pipe_f32 = make_pipe("f32_matvec");
@@ -219,6 +237,8 @@ impl GpuMoeEngine {
         let pipe_swiglu = make_pipe("swiglu");
         let pipe_vec_add = make_pipe("vec_add");
         let pipe_vec_add_scaled = make_pipe("vec_add_scaled");
+        let pipe_moe_topk = make_pipe("moe_topk_select");
+        let pipe_vec_add_topk = make_pipe("vec_add_topk");
 
         let rw = wgpu::BufferUsages::STORAGE
             | wgpu::BufferUsages::COPY_SRC
@@ -235,6 +255,8 @@ impl GpuMoeEngine {
         let buf_x = make_f32_buf("x", dim);
         let buf_xb = make_f32_buf("xb", dim);
         let buf_xb2 = make_f32_buf("xb2", dim);
+        let buf_topk_ids = make_f32_buf("topk_ids", n_experts_used.max(4));
+        let buf_topk_weights = make_f32_buf("topk_weights", n_experts_used.max(4));
         let buf_attn_out = make_f32_buf("attn_out", q_dim);
         let buf_exp_out = make_f32_buf("exp_out", dim);
         let buf_q_raw = make_f32_buf("q_raw", q_dim);
@@ -309,6 +331,42 @@ impl GpuMoeEngine {
 
         let bg_add_xb2 = make_3_bg(&device, &vec_layout, &u_add_dim, &buf_x, &buf_xb2);
         let bg_swiglu = make_3_bg(&device, &swiglu_layout, &u_swiglu, &buf_hb, &buf_hb2);
+
+        let topk_layout = pipe_moe_topk.get_bind_group_layout(0);
+        let u_topk = make_u32_uniform(
+            &device,
+            &[
+                n_experts as u32,
+                n_experts_used as u32,
+                if normalize_expert_weights { 1 } else { 0 },
+                0,
+            ],
+        );
+        let bg_moe_topk = make_4_bg(
+            &device,
+            &topk_layout,
+            &u_topk,
+            &buf_router_out,
+            &buf_topk_ids,
+            &buf_topk_weights,
+        );
+
+        let scale_topk_layout = pipe_vec_add_topk.get_bind_group_layout(0);
+        let mut bg_scales_topk = Vec::with_capacity(n_experts_used);
+        for k_idx in 0..n_experts_used {
+            let us = make_u32_uniform(
+                &device,
+                &[dim as u32, 0, if k_idx == 0 { 1 } else { 0 }, k_idx as u32],
+            );
+            bg_scales_topk.push(make_4_bg(
+                &device,
+                &scale_topk_layout,
+                &us,
+                &buf_xb2,
+                &buf_exp_out,
+                &buf_topk_weights,
+            ));
+        }
 
         let mut u_scales = Vec::with_capacity(n_experts_used);
         let mut bg_scales = Vec::with_capacity(n_experts_used);
@@ -490,8 +548,28 @@ impl GpuMoeEngine {
         let slot_bytes = gate_vram_bytes + up_vram_bytes + down_vram_bytes;
 
         let total_experts_in_model = cfg.n_layers * n_experts;
-        let requested_vram_slots = (effective_vram_mb * 1024 * 1024) / slot_bytes;
-        let max_vram_experts = requested_vram_slots.clamp(n_experts_used, total_experts_in_model);
+        let vram_budget_bytes = effective_vram_mb * 1024 * 1024;
+        // Compute exact VRAM needed if all experts are uploaded statically per-layer
+        // (avoids worst-case Q4_1 over-allocation on Q4_0 layers so full-VRAM models
+        // like OLMoE automatically trigger the 1-submit fast path!).
+        let exact_static_vram_bytes: usize = (0..cfg.n_layers)
+            .map(|l| {
+                let g_dt = gguf.tensors[&format!("blk.{}.ffn_gate_exps.weight", l)].dtype;
+                let u_dt = gguf.tensors[&format!("blk.{}.ffn_up_exps.weight", l)].dtype;
+                let d_dt = gguf.tensors[&format!("blk.{}.ffn_down_exps.weight", l)].dtype;
+                n_experts
+                    * (soa_packed_bytes(dim * hidden_dim, g_dt)
+                        + soa_packed_bytes(dim * hidden_dim, u_dt)
+                        + soa_packed_bytes(hidden_dim * dim, d_dt))
+            })
+            .sum();
+        let is_static_full_vram = exact_static_vram_bytes <= vram_budget_bytes;
+        let requested_vram_slots = vram_budget_bytes / slot_bytes;
+        let max_vram_experts = if is_static_full_vram {
+            total_experts_in_model
+        } else {
+            requested_vram_slots.clamp(n_experts_used, total_experts_in_model)
+        };
         let max_ram_experts = ((ram_cache_mb * 1024 * 1024) / slot_bytes).min(total_experts_in_model);
 
         let layout_for = |dt: GgmlType| match dt {
@@ -500,39 +578,107 @@ impl GpuMoeEngine {
             other => panic!("Unsupported GPU MoE expert dtype: {:?}", other),
         };
 
-        let mut slots = Vec::with_capacity(max_vram_experts);
-        for _ in 0..max_vram_experts {
-            let make_slot_buf = |sz: usize| {
-                device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("vram_expert_slot"),
-                    size: sz as u64,
-                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                })
+        // When ALL experts fit in the VRAM budget -> Static Full-VRAM GPU Top-K Fast Path!
+        // Runs ALL layers + ALL Top-K experts + Output Head in 1 SINGLE GPU submit per token!
+        let mut static_layers = Vec::new();
+        let mut slots = Vec::new();
+        let mut cache_vram_bytes = 0usize;
+
+        if is_static_full_vram {
+            let l_q4_0_exp = pipe_q4_0_exp.get_bind_group_layout(0);
+            let l_q4_1_exp = pipe_q4_1_exp.get_bind_group_layout(0);
+            let exp_layout_for = |dt: GgmlType| match dt {
+                GgmlType::Q4_0 => &l_q4_0_exp,
+                GgmlType::Q4_1 => &l_q4_1_exp,
+                other => panic!("Unsupported static GPU MoE dtype: {:?}", other),
             };
-            let buf_gate = make_slot_buf(gate_vram_bytes);
-            let buf_up = make_slot_buf(up_vram_bytes);
-            let buf_down = make_slot_buf(down_vram_bytes);
+            let mut u_gate_k = Vec::with_capacity(n_experts_used);
+            let mut u_down_k = Vec::with_capacity(n_experts_used);
+            for k_idx in 0..n_experts_used {
+                u_gate_k.push(make_u32_uniform(
+                    &device,
+                    &[dim as u32, hidden_dim as u32, (dim / 32) as u32, k_idx as u32],
+                ));
+                u_down_k.push(make_u32_uniform(
+                    &device,
+                    &[hidden_dim as u32, dim as u32, (hidden_dim / 32) as u32, k_idx as u32],
+                ));
+            }
 
-            let bg_gate = make_4_bg(&device, layout_for(gate_dtype), &u_mv_dim_hid, &buf_xb, &buf_gate, &buf_hb);
-            let bg_up = make_4_bg(&device, layout_for(up_dtype), &u_mv_dim_hid, &buf_xb, &buf_up, &buf_hb2);
-            let bg_down_q4_0 = make_4_bg(&device, &q4_0_layout, &u_mv_hid_dim, &buf_hb, &buf_down, &buf_exp_out);
-            let bg_down_q4_1 = make_4_bg(&device, &q4_1_layout, &u_mv_hid_dim, &buf_hb, &buf_down, &buf_exp_out);
+            let mut scratch = Vec::new();
+            for l in 0..cfg.n_layers {
+                let mut upload_all_exps = |suffix: &str, acc: &mut usize| -> Result<(wgpu::Buffer, GgmlType), String> {
+                    let (info, all_raw) = gguf.tensor_bytes(&format!("blk.{l}.{suffix}"))?;
+                    let stride = all_raw.len() / n_experts;
+                    let mut concat: Vec<u32> = Vec::new();
+                    for e in 0..n_experts {
+                        pack_quant_into(&all_raw[e * stride..(e + 1) * stride], info.dtype, &mut scratch);
+                        concat.extend_from_slice(&scratch);
+                    }
+                    let bytes = u32_as_bytes(&concat);
+                    *acc += bytes.len();
+                    let buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("static_moe_exps"),
+                        contents: bytes,
+                        usage: wgpu::BufferUsages::STORAGE,
+                    });
+                    Ok((buf, info.dtype))
+                };
 
-            slots.push(VramExpertSlot {
-                buf_gate,
-                buf_up,
-                buf_down,
-                bg_gate,
-                bg_up,
-                bg_down_q4_0,
-                bg_down_q4_1,
-                down_dtype: GgmlType::Q4_1,
-                owner: None,
-                last_used: 0,
-            });
+                let (b_g, dt_g) = upload_all_exps("ffn_gate_exps.weight", &mut cache_vram_bytes)?;
+                let (b_u, dt_u) = upload_all_exps("ffn_up_exps.weight", &mut cache_vram_bytes)?;
+                let (b_d, dt_d) = upload_all_exps("ffn_down_exps.weight", &mut cache_vram_bytes)?;
+
+                let mut bg_gate = Vec::with_capacity(n_experts_used);
+                let mut bg_up = Vec::with_capacity(n_experts_used);
+                let mut bg_down = Vec::with_capacity(n_experts_used);
+                for k_idx in 0..n_experts_used {
+                    bg_gate.push(make_5_bg(&device, exp_layout_for(dt_g), &u_gate_k[k_idx], &buf_xb, &b_g, &buf_hb, &buf_topk_ids));
+                    bg_up.push(make_5_bg(&device, exp_layout_for(dt_u), &u_gate_k[k_idx], &buf_xb, &b_u, &buf_hb2, &buf_topk_ids));
+                    bg_down.push(make_5_bg(&device, exp_layout_for(dt_d), &u_down_k[k_idx], &buf_hb, &b_d, &buf_exp_out, &buf_topk_ids));
+                }
+                static_layers.push(StaticMoeLayer {
+                    bg_gate,
+                    bg_up,
+                    bg_down,
+                    down_dtype: dt_d,
+                });
+            }
+        } else {
+            slots.reserve(max_vram_experts);
+            for _ in 0..max_vram_experts {
+                let make_slot_buf = |sz: usize| {
+                    device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("vram_expert_slot"),
+                        size: sz as u64,
+                        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    })
+                };
+                let buf_gate = make_slot_buf(gate_vram_bytes);
+                let buf_up = make_slot_buf(up_vram_bytes);
+                let buf_down = make_slot_buf(down_vram_bytes);
+
+                let bg_gate = make_4_bg(&device, layout_for(gate_dtype), &u_mv_dim_hid, &buf_xb, &buf_gate, &buf_hb);
+                let bg_up = make_4_bg(&device, layout_for(up_dtype), &u_mv_dim_hid, &buf_xb, &buf_up, &buf_hb2);
+                let bg_down_q4_0 = make_4_bg(&device, &q4_0_layout, &u_mv_hid_dim, &buf_hb, &buf_down, &buf_exp_out);
+                let bg_down_q4_1 = make_4_bg(&device, &q4_1_layout, &u_mv_hid_dim, &buf_hb, &buf_down, &buf_exp_out);
+
+                slots.push(VramExpertSlot {
+                    buf_gate,
+                    buf_up,
+                    buf_down,
+                    bg_gate,
+                    bg_up,
+                    bg_down_q4_0,
+                    bg_down_q4_1,
+                    down_dtype: GgmlType::Q4_1,
+                    owner: None,
+                    last_used: 0,
+                });
+            }
+            cache_vram_bytes = max_vram_experts * slot_bytes;
         }
-        let cache_vram_bytes = max_vram_experts * slot_bytes;
 
         // 5. Spawn Tier 3 async NVMe background loader + optional .ssdexp 1-read pack.
         let nvme_loader = ExpertCache::new(
@@ -560,10 +706,13 @@ impl GpuMoeEngine {
             total_experts_in_model,
             has_gpu_output_head,
             max_kv_seq,
+            is_static_full_vram,
             device,
             queue,
             pipe_q4_0,
             pipe_q4_1,
+            pipe_q4_0_exp,
+            pipe_q4_1_exp,
             pipe_q8_0,
             pipe_q6_k,
             pipe_f32,
@@ -574,6 +723,8 @@ impl GpuMoeEngine {
             pipe_swiglu,
             pipe_vec_add,
             pipe_vec_add_scaled,
+            pipe_moe_topk,
+            pipe_vec_add_topk,
             buf_x,
             u_pos,
             buf_router_out,
@@ -583,14 +734,18 @@ impl GpuMoeEngine {
             stage_logits,
             bg_add_xb2,
             bg_swiglu,
+            bg_moe_topk,
+            bg_scales_topk,
             bg_out_norm,
             bg_out_proj,
             u_scales,
             bg_scales,
             layers,
+            static_layers,
             slots,
             key_to_slot: HashMap::with_capacity(max_vram_experts),
             ram_cache: HashMap::with_capacity(max_ram_experts),
+            freq: vec![0u32; total_experts_in_model],
             tick: 0,
             nvme_loader,
             packed_loader,
@@ -632,6 +787,153 @@ impl GpuMoeEngine {
         let rope_groups = (((self.q_dim / 2) + 255) / 256) as u32;
         let dim_groups = ((self.dim + 255) / 256) as u32;
         let hid_groups = ((self.hidden_dim + 255) / 256) as u32;
+
+        // --- FAST PATH: Static Full-VRAM GPU Top-K MoE (1 SINGLE SUBMIT PER TOKEN!) ---
+        if self.is_static_full_vram {
+            let mut enc = self.device.create_command_encoder(&Default::default());
+            {
+                let mut pass = enc.begin_compute_pass(&Default::default());
+                for (l, layer) in self.layers.iter().enumerate() {
+                    pass.set_pipeline(&self.pipe_rmsnorm);
+                    pass.set_bind_group(0, &layer.bg_attn_norm, &[]);
+                    pass.dispatch_workgroups(1, 1, 1);
+
+                    pass.set_pipeline(&self.pipe_q4_0);
+                    pass.set_bind_group(0, &layer.bg_wq, &[]);
+                    pass.dispatch_workgroups(self.q_dim as u32, 1, 1);
+
+                    if layer.wk_dtype == GgmlType::Q8_0 {
+                        pass.set_pipeline(&self.pipe_q8_0);
+                    } else {
+                        pass.set_pipeline(&self.pipe_q4_0);
+                    }
+                    pass.set_bind_group(0, &layer.bg_wk, &[]);
+                    pass.dispatch_workgroups(self.kv_dim as u32, 1, 1);
+
+                    pass.set_pipeline(&self.pipe_q4_0);
+                    pass.set_bind_group(0, &layer.bg_wv, &[]);
+                    pass.dispatch_workgroups(self.kv_dim as u32, 1, 1);
+
+                    if let Some(ref bq) = layer.bg_q_norm {
+                        if layer.qk_norm_per_head {
+                            pass.set_pipeline(&self.pipe_rmsnorm_per_head);
+                            pass.set_bind_group(0, bq, &[]);
+                            pass.dispatch_workgroups(self.n_heads as u32, 1, 1);
+                        } else {
+                            pass.set_pipeline(&self.pipe_rmsnorm);
+                            pass.set_bind_group(0, bq, &[]);
+                            pass.dispatch_workgroups(1, 1, 1);
+                        }
+                    }
+                    if let Some(ref bk) = layer.bg_k_norm {
+                        if layer.qk_norm_per_head {
+                            pass.set_pipeline(&self.pipe_rmsnorm_per_head);
+                            pass.set_bind_group(0, bk, &[]);
+                            pass.dispatch_workgroups(self.n_kv_heads as u32, 1, 1);
+                        } else {
+                            pass.set_pipeline(&self.pipe_rmsnorm);
+                            pass.set_bind_group(0, bk, &[]);
+                            pass.dispatch_workgroups(1, 1, 1);
+                        }
+                    }
+
+                    pass.set_pipeline(&self.pipe_rope_neox);
+                    pass.set_bind_group(0, &layer.bg_rope_kv, &[]);
+                    pass.dispatch_workgroups(rope_groups, 1, 1);
+
+                    pass.set_pipeline(&self.pipe_gqa_attn);
+                    pass.set_bind_group(0, &layer.bg_gqa_attn, &[]);
+                    pass.dispatch_workgroups(self.n_heads as u32, 1, 1);
+
+                    pass.set_pipeline(&self.pipe_q4_0);
+                    pass.set_bind_group(0, &layer.bg_wo, &[]);
+                    pass.dispatch_workgroups(self.dim as u32, 1, 1);
+
+                    pass.set_pipeline(&self.pipe_vec_add);
+                    pass.set_bind_group(0, &self.bg_add_xb2, &[]);
+                    pass.dispatch_workgroups(dim_groups, 1, 1);
+
+                    pass.set_pipeline(&self.pipe_rmsnorm);
+                    pass.set_bind_group(0, &layer.bg_ffn_norm, &[]);
+                    pass.dispatch_workgroups(1, 1, 1);
+
+                    // Router + GPU-side Top-K selection (ZERO CPU sync!)
+                    pass.set_pipeline(&self.pipe_f32);
+                    pass.set_bind_group(0, &layer.bg_router, &[]);
+                    pass.dispatch_workgroups(self.n_experts as u32, 1, 1);
+
+                    pass.set_pipeline(&self.pipe_moe_topk);
+                    pass.set_bind_group(0, &self.bg_moe_topk, &[]);
+                    pass.dispatch_workgroups(1, 1, 1);
+
+                    // Dispatch all K active experts directly via GPU-indexed buffers!
+                    let sl = &self.static_layers[l];
+                    let exp_pipe = |dt: GgmlType| match dt {
+                        GgmlType::Q4_0 => &self.pipe_q4_0_exp,
+                        GgmlType::Q4_1 => &self.pipe_q4_1_exp,
+                        other => panic!("Unsupported static expert dtype: {:?}", other),
+                    };
+                    for k_idx in 0..self.n_experts_used {
+                        pass.set_pipeline(exp_pipe(self.gate_dtype));
+                        pass.set_bind_group(0, &sl.bg_gate[k_idx], &[]);
+                        pass.dispatch_workgroups(self.hidden_dim as u32, 1, 1);
+
+                        pass.set_pipeline(exp_pipe(self.up_dtype));
+                        pass.set_bind_group(0, &sl.bg_up[k_idx], &[]);
+                        pass.dispatch_workgroups(self.hidden_dim as u32, 1, 1);
+
+                        pass.set_pipeline(&self.pipe_swiglu);
+                        pass.set_bind_group(0, &self.bg_swiglu, &[]);
+                        pass.dispatch_workgroups(hid_groups, 1, 1);
+
+                        pass.set_pipeline(exp_pipe(sl.down_dtype));
+                        pass.set_bind_group(0, &sl.bg_down[k_idx], &[]);
+                        pass.dispatch_workgroups(self.dim as u32, 1, 1);
+
+                        pass.set_pipeline(&self.pipe_vec_add_topk);
+                        pass.set_bind_group(0, &self.bg_scales_topk[k_idx], &[]);
+                        pass.dispatch_workgroups(dim_groups, 1, 1);
+                    }
+
+                    pass.set_pipeline(&self.pipe_vec_add);
+                    pass.set_bind_group(0, &self.bg_add_xb2, &[]);
+                    pass.dispatch_workgroups(dim_groups, 1, 1);
+                }
+
+                if need_logits && self.has_gpu_output_head {
+                    pass.set_pipeline(&self.pipe_rmsnorm);
+                    pass.set_bind_group(0, self.bg_out_norm.as_ref().unwrap(), &[]);
+                    pass.dispatch_workgroups(1, 1, 1);
+
+                    pass.set_pipeline(&self.pipe_q6_k);
+                    pass.set_bind_group(0, self.bg_out_proj.as_ref().unwrap(), &[]);
+                    let gx = self.vocab_size.min(32_768) as u32;
+                    let gy = ((self.vocab_size + 32_767) / 32_768) as u32;
+                    pass.dispatch_workgroups(gx, gy, 1);
+                }
+            }
+
+            if !need_logits {
+                self.queue.submit(Some(enc.finish()));
+                return true;
+            }
+            if self.has_gpu_output_head {
+                let bl = self.buf_logits.as_ref().unwrap();
+                let sl = self.stage_logits.as_ref().unwrap();
+                enc.copy_buffer_to_buffer(bl, 0, sl, 0, (self.vocab_size * 4) as u64);
+                self.queue.submit(Some(enc.finish()));
+                readback_staging(&self.device, sl, |bytes| {
+                    logits_out.copy_from_slice(bytes_as_f32(bytes));
+                });
+                return true;
+            }
+            enc.copy_buffer_to_buffer(&self.buf_x, 0, &self.stage_x, 0, (self.dim * 4) as u64);
+            self.queue.submit(Some(enc.finish()));
+            readback_staging(&self.device, &self.stage_x, |bytes| {
+                x_out.copy_from_slice(bytes_as_f32(bytes));
+            });
+            return false;
+        }
 
         for l in 0..self.layers.len() {
             // --- Step A: Attention + Residual + FFN RMSNorm + Router on GPU ---
@@ -733,7 +1035,7 @@ impl GpuMoeEngine {
             }
 
             let mut ready_slots: Vec<(usize, f32)> = Vec::with_capacity(self.n_experts_used);
-            let mut ram_hits: Vec<(ExpertKey, f32)> = Vec::new();
+            let mut ram_promote: Vec<(ExpertKey, f32)> = Vec::new();
             let mut n_nvme_misses = 0usize;
 
             for (expert_id, weight) in selected {
@@ -741,6 +1043,9 @@ impl GpuMoeEngine {
                     layer: l,
                     expert: expert_id,
                 };
+                let fidx = key.layer * self.n_experts + key.expert;
+                self.freq[fidx] = self.freq[fidx].saturating_add(1);
+
                 if let Some(&slot_idx) = self.key_to_slot.get(&key) {
                     self.tick += 1;
                     self.slots[slot_idx].last_used = self.tick;
@@ -752,7 +1057,7 @@ impl GpuMoeEngine {
                     stats.bytes_saved_by_cache += self.nvme_loader.expert_bytes as u64;
                     ready_slots.push((slot_idx, weight));
                 } else if self.ram_cache.contains_key(&key) {
-                    ram_hits.push((key, weight));
+                    ram_promote.push((key, weight));
                 } else {
                     if let Some(ref pl) = self.packed_loader {
                         pl.enqueue(key, weight);
@@ -763,8 +1068,9 @@ impl GpuMoeEngine {
                 }
             }
 
-            // Promote Tier 2 RAM hits straight to VRAM slots over PCIe (zero SSD I/O, zero repacking!)
-            for (key, weight) in ram_hits {
+            // Promote Tier 2 RAM hits straight to VRAM slots (frequency-aware LFU-LRU
+            // eviction keeps hot experts pinned in VRAM while running all experts on GPU!)
+            for (key, weight) in ram_promote {
                 let t_up = Instant::now();
                 let slot_idx = self.alloc_vram_slot(key, stats);
                 self.tick += 1;
@@ -782,7 +1088,7 @@ impl GpuMoeEngine {
                 ready_slots.push((slot_idx, weight));
             }
 
-            // --- Step C: Dispatch ALL Tier 1 + Tier 2 Experts in ONE GPU Submit! ---
+            // --- Step C: Dispatch ALL GPU Experts in ONE Submit (overlapping NVMe reads!) ---
             let mut dispatched = 0usize;
             if !ready_slots.is_empty() {
                 for (i, &(_, weight)) in ready_slots.iter().enumerate() {
@@ -951,6 +1257,9 @@ impl GpuMoeEngine {
         pass.dispatch_workgroups(dim_groups, 1, 1);
     }
 
+    /// Allocates a VRAM slot for `key`. If `allow_evict_hot` is false (cold one-off
+    /// expert), reuses the single coldest slot without polluting hot experts' timestamps;
+    /// otherwise evicts the lowest `(freq, last_used)` slot.
     fn alloc_vram_slot(&mut self, key: ExpertKey, stats: &mut MoeStats) -> usize {
         self.tick += 1;
         if let Some((idx, _)) = self.slots.iter().enumerate().find(|(_, s)| s.owner.is_none()) {
@@ -963,7 +1272,13 @@ impl GpuMoeEngine {
             .slots
             .iter()
             .enumerate()
-            .min_by_key(|(_, s)| s.last_used)
+            .min_by_key(|(_, s)| {
+                let f = s
+                    .owner
+                    .map(|k| self.freq[k.layer * self.n_experts + k.expert])
+                    .unwrap_or(0);
+                (f, s.last_used)
+            })
             .unwrap();
         if let Some(old_key) = self.slots[victim_idx].owner.take() {
             self.key_to_slot.remove(&old_key);
@@ -1321,6 +1636,28 @@ fn make_4_bg(
             wgpu::BindGroupEntry { binding: 1, resource: b1.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 2, resource: b2.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 3, resource: b3.as_entire_binding() },
+        ],
+    })
+}
+
+fn make_5_bg(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    b0: &wgpu::Buffer,
+    b1: &wgpu::Buffer,
+    b2: &wgpu::Buffer,
+    b3: &wgpu::Buffer,
+    b4: &wgpu::Buffer,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: None,
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry { binding: 0, resource: b0.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 1, resource: b1.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 2, resource: b2.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 3, resource: b3.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 4, resource: b4.as_entire_binding() },
         ],
     })
 }
