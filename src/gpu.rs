@@ -1,31 +1,66 @@
-//! # Milestone 3.5: Full-GPU Compute Engine (1 Submission Per Token!)
+//! # Dense GPU Compute Engine (`wgpu` / Vulkan / DX12) — v0.2 Multi-Quant + Fast Prefill!
 //!
-//! Upgrades Milestone 3 by moving **RoPE**, **KV Cache**, and **Grouped-Query
-//! Attention** into GTX 1060 VRAM so ALL GPU layers (and the output classifier
-//! head) execute in **ONE single Vulkan command buffer submission per token**!
+//! Supports ALL common GGUF quantization formats on your GTX 1060 6GB:
+//! - `Q8_0` (8-bit SoA)
+//! - `Q4_0` (4-bit SoA)
+//! - `Q4_1` & `Q4_K` (4-bit scale+min SoA — unlocks `Q4_K_M` 7B/8B models!)
+//! - `Q6_K` (6-bit 16-elem SoA with 2D dispatch for >65K vocabularies)
 //!
-//! That eliminates 22 per-layer WDDM GPU→CPU fence waits per token down to **1**.
+//! Also includes **Zero-Readback Fast Prefill** (`run_prefill_token`), which
+//! populates the VRAM KV cache for prompt tokens `0..N-2` without running the
+//! expensive `output.weight` classifier head or stalling on a CPU readback!
 
 use crate::gguf::GgmlType;
-use crate::math::f16_to_f32;
+use crate::gpu_moe::pack_quant_into;
 use crate::model::LlamaModel;
 use std::borrow::Cow;
 use wgpu::util::DeviceExt;
 
-/// A pre-uploaded GPU layer with every bind group (including its own VRAM KV
-/// cache) created once at startup — zero allocations during token generation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(non_camel_case_types)]
+enum QuantPipe {
+    Q8_0,
+    Q4_0,
+    Q4_1, // Also used for losslessly unpacked Q4_K!
+    Q6_K,
+}
+
+impl QuantPipe {
+    fn from_ggml(dt: GgmlType) -> Result<Self, String> {
+        match dt {
+            GgmlType::Q8_0 => Ok(Self::Q8_0),
+            GgmlType::Q4_0 => Ok(Self::Q4_0),
+            GgmlType::Q4_1 | GgmlType::Q4_K => Ok(Self::Q4_1),
+            GgmlType::Q6_K => Ok(Self::Q6_K),
+            other => Err(format!("Unsupported GPU dense dtype: {:?}", other)),
+        }
+    }
+
+    fn block_elems(self) -> usize {
+        match self {
+            Self::Q6_K => 16,
+            _ => 32,
+        }
+    }
+}
+
+struct QuantBinding {
+    bg: wgpu::BindGroup,
+    pipe: QuantPipe,
+}
+
 struct GpuLayer {
     bg_attn_norm: wgpu::BindGroup,
-    bg_wq: wgpu::BindGroup,
-    bg_wk: wgpu::BindGroup,
-    bg_wv: wgpu::BindGroup,
+    wq: QuantBinding,
+    wk: QuantBinding,
+    wv: QuantBinding,
     bg_rope_kv: wgpu::BindGroup,
     bg_gqa_attn: wgpu::BindGroup,
-    bg_wo: wgpu::BindGroup,
+    wo: QuantBinding,
     bg_ffn_norm: wgpu::BindGroup,
-    bg_w_gate: wgpu::BindGroup,
-    bg_w_up: wgpu::BindGroup,
-    bg_w_down: wgpu::BindGroup,
+    w_gate: QuantBinding,
+    w_up: QuantBinding,
+    w_down: QuantBinding,
 }
 
 pub struct GpuEngine {
@@ -34,40 +69,37 @@ pub struct GpuEngine {
     pub n_gpu_layers: usize,
     pub has_output_head: bool,
     pub vram_bytes: usize,
+    pub max_kv_seq: usize,
 
     device: wgpu::Device,
     queue: wgpu::Queue,
 
-    // Compute pipelines
-    pipe_matvec: wgpu::ComputePipeline,
+    pipe_q8_0: wgpu::ComputePipeline,
+    pipe_q4_0: wgpu::ComputePipeline,
+    pipe_q4_1: wgpu::ComputePipeline,
+    pipe_q6_k: wgpu::ComputePipeline,
     pipe_rmsnorm: wgpu::ComputePipeline,
     pipe_rope_kv: wgpu::ComputePipeline,
     pipe_gqa_attn: wgpu::ComputePipeline,
     pipe_swiglu: wgpu::ComputePipeline,
     pipe_vec_add: wgpu::ComputePipeline,
 
-    // Scratchpad VRAM buffers
     buf_x: wgpu::Buffer,
     u_pos: wgpu::Buffer,
     buf_logits: Option<wgpu::Buffer>,
 
-    // Staging readback buffers
     stage_x: wgpu::Buffer,
     stage_logits: Option<wgpu::Buffer>,
 
-    // Cached bind groups for reusable elementwise ops
     bg_add_xb2: wgpu::BindGroup,
     bg_add_xb: wgpu::BindGroup,
     bg_swiglu: wgpu::BindGroup,
 
-    // Per-layer cached bind groups
     layers: Vec<GpuLayer>,
 
-    // Optional output classifier head on GPU
     bg_out_norm: Option<wgpu::BindGroup>,
-    bg_out_proj: Option<wgpu::BindGroup>,
+    out_proj: Option<QuantBinding>,
 
-    // Dimensions for dispatch counts
     dim: usize,
     kv_dim: usize,
     hidden_dim: usize,
@@ -77,8 +109,6 @@ pub struct GpuEngine {
 }
 
 impl GpuEngine {
-    /// Initializes `wgpu`, selects the GTX 1060, compiles all 6 WGSL shaders,
-    /// allocates per-layer VRAM KV caches, and uploads `n_gpu_layers` to VRAM.
     pub fn new(
         model: &LlamaModel,
         n_gpu_layers: usize,
@@ -130,9 +160,16 @@ impl GpuEngine {
             })
         };
 
-        let pipe_matvec = make_pipeline("q8_0_matvec");
+        let pipe_q8_0 = make_pipeline("q8_0_matvec");
+        let pipe_q4_0 = make_pipeline("q4_0_matvec");
+        let pipe_q4_1 = make_pipeline("q4_1_matvec");
+        let pipe_q6_k = make_pipeline("q6_k_matvec");
         let pipe_rmsnorm = make_pipeline("rmsnorm");
-        let pipe_rope_kv = make_pipeline("rope_and_kv_write");
+        let pipe_rope_kv = make_pipeline(if cfg.use_neox_rope {
+            "rope_neox_and_kv_write"
+        } else {
+            "rope_and_kv_write"
+        });
         let pipe_gqa_attn = make_pipeline("gqa_attention");
         let pipe_swiglu = make_pipeline("swiglu");
         let pipe_vec_add = make_pipeline("vec_add");
@@ -173,7 +210,6 @@ impl GpuEngine {
             mapped_at_creation: false,
         });
 
-        // Uniform buffers
         let u_norm = make_uniform_u32(
             &device,
             "u_norm",
@@ -181,10 +217,6 @@ impl GpuEngine {
         );
         let u_add_dim = make_uniform_u32(&device, "u_add_dim", &[dim as u32, 0, 0, 0]);
         let u_swiglu = make_uniform_u32(&device, "u_swiglu", &[hidden_dim as u32, 0, 0, 0]);
-        let u_mv_dim_dim = make_matvec_uniform(&device, dim, dim);
-        let u_mv_dim_kv = make_matvec_uniform(&device, dim, kv_dim);
-        let u_mv_dim_hid = make_matvec_uniform(&device, dim, hidden_dim);
-        let u_mv_hid_dim = make_matvec_uniform(&device, hidden_dim, dim);
 
         let inv_sqrt_d = 1.0f32 / (head_dim as f32).sqrt();
         let kv_mul = (cfg.n_heads / cfg.n_kv_heads) as u32;
@@ -203,7 +235,6 @@ impl GpuEngine {
             usage: wgpu::BufferUsages::UNIFORM,
         });
 
-        // Dynamic position uniform: updated once per token via `queue.write_buffer`.
         let u_pos = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("u_pos"),
             size: 16,
@@ -214,7 +245,10 @@ impl GpuEngine {
         let vec_layout = pipe_vec_add.get_bind_group_layout(0);
         let swiglu_layout = pipe_swiglu.get_bind_group_layout(0);
         let norm_layout = pipe_rmsnorm.get_bind_group_layout(0);
-        let mv_layout = pipe_matvec.get_bind_group_layout(0);
+        let l_q8_0 = pipe_q8_0.get_bind_group_layout(0);
+        let l_q4_0 = pipe_q4_0.get_bind_group_layout(0);
+        let l_q4_1 = pipe_q4_1.get_bind_group_layout(0);
+        let l_q6_k = pipe_q6_k.get_bind_group_layout(0);
         let rope_layout = pipe_rope_kv.get_bind_group_layout(0);
         let attn_layout = pipe_gqa_attn.get_bind_group_layout(0);
 
@@ -222,11 +256,49 @@ impl GpuEngine {
         let bg_add_xb = make_vec_bg(&device, &vec_layout, &u_add_dim, &buf_x, &buf_xb);
         let bg_swiglu = make_vec_bg(&device, &swiglu_layout, &u_swiglu, &buf_hb, &buf_hb2);
 
-        // Upload layers + allocate VRAM KV caches.
         let mut vram_bytes = 0usize;
-        let mut layers = Vec::with_capacity(n_gpu_layers);
-        let kv_cache_elems = cfg.max_seq_len * kv_dim;
+        let mut pack_scratch = Vec::new();
 
+        let mut bind_matrix = |raw: &[u8],
+                               dtype: GgmlType,
+                               in_d: usize,
+                               out_d: usize,
+                               x_buf: &wgpu::Buffer,
+                               out_buf: &wgpu::Buffer,
+                               vram_acc: &mut usize|
+         -> Result<QuantBinding, String> {
+            let pipe = QuantPipe::from_ggml(dtype)?;
+            pack_quant_into(raw, dtype, &mut pack_scratch);
+            let bytes = u32_as_bytes(&pack_scratch);
+            *vram_acc += bytes.len();
+            let w_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("dense_quant_w"),
+                contents: bytes,
+                usage: wgpu::BufferUsages::STORAGE,
+            });
+            let u_mv = make_uniform_u32(
+                &device,
+                "u_mv",
+                &[in_d as u32, out_d as u32, (in_d / pipe.block_elems()) as u32, 0],
+            );
+            let layout = match pipe {
+                QuantPipe::Q8_0 => &l_q8_0,
+                QuantPipe::Q4_0 => &l_q4_0,
+                QuantPipe::Q4_1 => &l_q4_1,
+                QuantPipe::Q6_K => &l_q6_k,
+            };
+            let bg = make_4_bg(&device, layout, &u_mv, x_buf, &w_buf, out_buf);
+            Ok(QuantBinding { bg, pipe })
+        };
+
+        // Keep GPU KV cache safely under ~256 MB VRAM
+        let bytes_per_pos = n_gpu_layers.max(1) * kv_dim * 4 * 2;
+        let max_kv_seq = (256 * 1024 * 1024 / bytes_per_pos.max(1))
+            .clamp(512, cfg.max_seq_len)
+            .min(2048);
+        let kv_cache_elems = max_kv_seq * kv_dim;
+
+        let mut layers = Vec::with_capacity(n_gpu_layers);
         for l in 0..n_gpu_layers {
             let norms = &model.layer_norms[l];
             let (wq_b, wq_t, wk_b, wk_t, wv_b, wv_t, wo_b, wo_t, wg_b, wg_t, wu_b, wu_t, wd_b, wd_t) =
@@ -235,15 +307,14 @@ impl GpuEngine {
             let b_anorm = upload_f32_buf(&device, &norms.attn_norm, &mut vram_bytes);
             let b_fnorm = upload_f32_buf(&device, &norms.ffn_norm, &mut vram_bytes);
 
-            let b_wq = upload_q8_matrix(&device, wq_b, wq_t, &mut vram_bytes)?;
-            let b_wk = upload_q8_matrix(&device, wk_b, wk_t, &mut vram_bytes)?;
-            let b_wv = upload_q8_matrix(&device, wv_b, wv_t, &mut vram_bytes)?;
-            let b_wo = upload_q8_matrix(&device, wo_b, wo_t, &mut vram_bytes)?;
-            let b_wg = upload_q8_matrix(&device, wg_b, wg_t, &mut vram_bytes)?;
-            let b_wu = upload_q8_matrix(&device, wu_b, wu_t, &mut vram_bytes)?;
-            let b_wd = upload_q8_matrix(&device, wd_b, wd_t, &mut vram_bytes)?;
+            let wq = bind_matrix(wq_b, wq_t, dim, dim, &buf_xb, &buf_q, &mut vram_bytes)?;
+            let wk = bind_matrix(wk_b, wk_t, dim, kv_dim, &buf_xb, &buf_k, &mut vram_bytes)?;
+            let wv = bind_matrix(wv_b, wv_t, dim, kv_dim, &buf_xb, &buf_v, &mut vram_bytes)?;
+            let wo = bind_matrix(wo_b, wo_t, dim, dim, &buf_xb, &buf_xb2, &mut vram_bytes)?;
+            let w_gate = bind_matrix(wg_b, wg_t, dim, hidden_dim, &buf_xb, &buf_hb, &mut vram_bytes)?;
+            let w_up = bind_matrix(wu_b, wu_t, dim, hidden_dim, &buf_xb, &buf_hb2, &mut vram_bytes)?;
+            let w_down = bind_matrix(wd_b, wd_t, hidden_dim, dim, &buf_hb, &buf_xb, &mut vram_bytes)?;
 
-            // Per-layer VRAM KV cache (for TinyLlama: 2048 * 256 * 4B = 2.1 MB each).
             let b_k_cache = make_f32_buf("k_cache", kv_cache_elems);
             let b_v_cache = make_f32_buf("v_cache", kv_cache_elems);
             vram_bytes += kv_cache_elems * 4 * 2;
@@ -277,27 +348,26 @@ impl GpuEngine {
 
             layers.push(GpuLayer {
                 bg_attn_norm: make_4_bg(&device, &norm_layout, &u_norm, &buf_x, &b_anorm, &buf_xb),
-                bg_wq: make_4_bg(&device, &mv_layout, &u_mv_dim_dim, &buf_xb, &b_wq, &buf_q),
-                bg_wk: make_4_bg(&device, &mv_layout, &u_mv_dim_kv, &buf_xb, &b_wk, &buf_k),
-                bg_wv: make_4_bg(&device, &mv_layout, &u_mv_dim_kv, &buf_xb, &b_wv, &buf_v),
+                wq,
+                wk,
+                wv,
                 bg_rope_kv,
                 bg_gqa_attn,
-                bg_wo: make_4_bg(&device, &mv_layout, &u_mv_dim_dim, &buf_xb, &b_wo, &buf_xb2),
+                wo,
                 bg_ffn_norm: make_4_bg(&device, &norm_layout, &u_norm, &buf_x, &b_fnorm, &buf_xb),
-                bg_w_gate: make_4_bg(&device, &mv_layout, &u_mv_dim_hid, &buf_xb, &b_wg, &buf_hb),
-                bg_w_up: make_4_bg(&device, &mv_layout, &u_mv_dim_hid, &buf_xb, &b_wu, &buf_hb2),
-                bg_w_down: make_4_bg(&device, &mv_layout, &u_mv_hid_dim, &buf_hb, &b_wd, &buf_xb),
+                w_gate,
+                w_up,
+                w_down,
             });
         }
 
-        // Optional output classifier head on GPU.
         let mut buf_logits = None;
         let mut stage_logits = None;
         let mut bg_out_norm = None;
-        let mut bg_out_proj = None;
+        let mut out_proj = None;
         let mut has_output_head = false;
 
-        if offload_output_head && model.output.dtype == GgmlType::Q8_0 {
+        if offload_output_head && QuantPipe::from_ggml(model.output.dtype).is_ok() {
             let bl = make_f32_buf("logits", vocab_size);
             let sl = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("stage_logits"),
@@ -305,12 +375,11 @@ impl GpuEngine {
                 usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
-            let u_mv_out = make_matvec_uniform(&device, dim, vocab_size);
             let b_onorm = upload_f32_buf(&device, &model.output_norm, &mut vram_bytes);
-            let b_out = upload_q8_matrix(&device, model.output.bytes, model.output.dtype, &mut vram_bytes)?;
+            let op = bind_matrix(model.output.bytes, model.output.dtype, dim, vocab_size, &buf_xb, &bl, &mut vram_bytes)?;
 
             bg_out_norm = Some(make_4_bg(&device, &norm_layout, &u_norm, &buf_x, &b_onorm, &buf_xb));
-            bg_out_proj = Some(make_4_bg(&device, &mv_layout, &u_mv_out, &buf_xb, &b_out, &bl));
+            out_proj = Some(op);
             buf_logits = Some(bl);
             stage_logits = Some(sl);
             has_output_head = true;
@@ -322,9 +391,13 @@ impl GpuEngine {
             n_gpu_layers,
             has_output_head,
             vram_bytes,
+            max_kv_seq,
             device,
             queue,
-            pipe_matvec,
+            pipe_q8_0,
+            pipe_q4_0,
+            pipe_q4_1,
+            pipe_q6_k,
             pipe_rmsnorm,
             pipe_rope_kv,
             pipe_gqa_attn,
@@ -340,7 +413,7 @@ impl GpuEngine {
             bg_swiglu,
             layers,
             bg_out_norm,
-            bg_out_proj,
+            out_proj,
             dim,
             kv_dim,
             hidden_dim,
@@ -350,12 +423,102 @@ impl GpuEngine {
         })
     }
 
-    /// Executes ALL `n_gpu_layers` (and optionally the output head) in **ONE
-    /// single GPU command buffer submission**!
-    ///
-    /// Returns `true` if `logits_out` was populated directly on GPU (done with
-    /// the entire token!), or `false` if `x_out` was downloaded so CPU/NVMe can
-    /// finish the remaining layers.
+    fn dispatch_quant<'a>(
+        &'a self,
+        pass: &mut wgpu::ComputePass<'a>,
+        qb: &'a QuantBinding,
+        out_dim: usize,
+    ) {
+        match qb.pipe {
+            QuantPipe::Q8_0 => {
+                pass.set_pipeline(&self.pipe_q8_0);
+                pass.set_bind_group(0, &qb.bg, &[]);
+                pass.dispatch_workgroups(out_dim as u32, 1, 1);
+            }
+            QuantPipe::Q4_0 => {
+                pass.set_pipeline(&self.pipe_q4_0);
+                pass.set_bind_group(0, &qb.bg, &[]);
+                pass.dispatch_workgroups(out_dim as u32, 1, 1);
+            }
+            QuantPipe::Q4_1 => {
+                pass.set_pipeline(&self.pipe_q4_1);
+                pass.set_bind_group(0, &qb.bg, &[]);
+                pass.dispatch_workgroups(out_dim as u32, 1, 1);
+            }
+            QuantPipe::Q6_K => {
+                pass.set_pipeline(&self.pipe_q6_k);
+                pass.set_bind_group(0, &qb.bg, &[]);
+                let gx = out_dim.min(32_768) as u32;
+                let gy = ((out_dim + 32_767) / 32_768) as u32;
+                pass.dispatch_workgroups(gx, gy, 1);
+            }
+        }
+    }
+
+    fn encode_all_layers<'a>(&'a self, pass: &mut wgpu::ComputePass<'a>) {
+        let rope_groups = (((self.dim / 2) + 255) / 256) as u32;
+        let dim_groups = ((self.dim + 255) / 256) as u32;
+        let hid_groups = ((self.hidden_dim + 255) / 256) as u32;
+
+        for layer in &self.layers {
+            pass.set_pipeline(&self.pipe_rmsnorm);
+            pass.set_bind_group(0, &layer.bg_attn_norm, &[]);
+            pass.dispatch_workgroups(1, 1, 1);
+
+            self.dispatch_quant(pass, &layer.wq, self.dim);
+            self.dispatch_quant(pass, &layer.wk, self.kv_dim);
+            self.dispatch_quant(pass, &layer.wv, self.kv_dim);
+
+            pass.set_pipeline(&self.pipe_rope_kv);
+            pass.set_bind_group(0, &layer.bg_rope_kv, &[]);
+            pass.dispatch_workgroups(rope_groups, 1, 1);
+
+            pass.set_pipeline(&self.pipe_gqa_attn);
+            pass.set_bind_group(0, &layer.bg_gqa_attn, &[]);
+            pass.dispatch_workgroups(self.n_heads as u32, 1, 1);
+
+            self.dispatch_quant(pass, &layer.wo, self.dim);
+
+            pass.set_pipeline(&self.pipe_vec_add);
+            pass.set_bind_group(0, &self.bg_add_xb2, &[]);
+            pass.dispatch_workgroups(dim_groups, 1, 1);
+
+            pass.set_pipeline(&self.pipe_rmsnorm);
+            pass.set_bind_group(0, &layer.bg_ffn_norm, &[]);
+            pass.dispatch_workgroups(1, 1, 1);
+
+            self.dispatch_quant(pass, &layer.w_gate, self.hidden_dim);
+            self.dispatch_quant(pass, &layer.w_up, self.hidden_dim);
+
+            pass.set_pipeline(&self.pipe_swiglu);
+            pass.set_bind_group(0, &self.bg_swiglu, &[]);
+            pass.dispatch_workgroups(hid_groups, 1, 1);
+
+            self.dispatch_quant(pass, &layer.w_down, self.dim);
+
+            pass.set_pipeline(&self.pipe_vec_add);
+            pass.set_bind_group(0, &self.bg_add_xb, &[]);
+            pass.dispatch_workgroups(dim_groups, 1, 1);
+        }
+    }
+
+    /// Fast Zero-Readback Prefill for prompt tokens `0..N-2` when ALL layers are
+    /// on GPU! Skips the expensive `output.weight` head AND skips waiting for a
+    /// CPU readback — pipelining prompt tokens back-to-back on the GPU!
+    pub fn run_prefill_only(&self, x_in: &[f32], pos: usize) {
+        self.queue.write_buffer(&self.buf_x, 0, f32_as_bytes(x_in));
+        self.queue
+            .write_buffer(&self.u_pos, 0, u32_as_bytes(&[pos as u32, 0, 0, 0]));
+
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = enc.begin_compute_pass(&Default::default());
+            self.encode_all_layers(&mut pass);
+        }
+        self.queue.submit(Some(enc.finish()));
+    }
+
+    /// Executes ALL `n_gpu_layers` (and optionally the output head) in ONE GPU submit.
     pub fn run_forward(
         &self,
         x_in: &[f32],
@@ -363,88 +526,21 @@ impl GpuEngine {
         x_out: &mut [f32],
         logits_out: &mut [f32],
     ) -> bool {
-        // Upload token embedding (8 KB) and current position (16 B).
         self.queue.write_buffer(&self.buf_x, 0, f32_as_bytes(x_in));
         self.queue
             .write_buffer(&self.u_pos, 0, u32_as_bytes(&[pos as u32, 0, 0, 0]));
 
-        let rope_groups = (((self.dim / 2) + 255) / 256) as u32;
-        let dim_groups = ((self.dim + 255) / 256) as u32;
-        let hid_groups = ((self.hidden_dim + 255) / 256) as u32;
-
         let mut enc = self.device.create_command_encoder(&Default::default());
         {
             let mut pass = enc.begin_compute_pass(&Default::default());
+            self.encode_all_layers(&mut pass);
 
-            for layer in &self.layers {
-                // 1. Attention RMSNorm
-                pass.set_pipeline(&self.pipe_rmsnorm);
-                pass.set_bind_group(0, &layer.bg_attn_norm, &[]);
-                pass.dispatch_workgroups(1, 1, 1);
-
-                // 2. Q, K, V projections
-                pass.set_pipeline(&self.pipe_matvec);
-                pass.set_bind_group(0, &layer.bg_wq, &[]);
-                pass.dispatch_workgroups(self.dim as u32, 1, 1);
-                pass.set_bind_group(0, &layer.bg_wk, &[]);
-                pass.dispatch_workgroups(self.kv_dim as u32, 1, 1);
-                pass.set_bind_group(0, &layer.bg_wv, &[]);
-                pass.dispatch_workgroups(self.kv_dim as u32, 1, 1);
-
-                // 3. RoPE + write K, V into VRAM KV cache
-                pass.set_pipeline(&self.pipe_rope_kv);
-                pass.set_bind_group(0, &layer.bg_rope_kv, &[]);
-                pass.dispatch_workgroups(rope_groups, 1, 1);
-
-                // 4. Grouped-Query Multi-Head Attention (all 32 heads in parallel!)
-                pass.set_pipeline(&self.pipe_gqa_attn);
-                pass.set_bind_group(0, &layer.bg_gqa_attn, &[]);
-                pass.dispatch_workgroups(self.n_heads as u32, 1, 1);
-
-                // 5. Wo projection + Residual add
-                pass.set_pipeline(&self.pipe_matvec);
-                pass.set_bind_group(0, &layer.bg_wo, &[]);
-                pass.dispatch_workgroups(self.dim as u32, 1, 1);
-
-                pass.set_pipeline(&self.pipe_vec_add);
-                pass.set_bind_group(0, &self.bg_add_xb2, &[]);
-                pass.dispatch_workgroups(dim_groups, 1, 1);
-
-                // 6. FFN RMSNorm
-                pass.set_pipeline(&self.pipe_rmsnorm);
-                pass.set_bind_group(0, &layer.bg_ffn_norm, &[]);
-                pass.dispatch_workgroups(1, 1, 1);
-
-                // 7. SwiGLU Gate & Up projections + activation
-                pass.set_pipeline(&self.pipe_matvec);
-                pass.set_bind_group(0, &layer.bg_w_gate, &[]);
-                pass.dispatch_workgroups(self.hidden_dim as u32, 1, 1);
-                pass.set_bind_group(0, &layer.bg_w_up, &[]);
-                pass.dispatch_workgroups(self.hidden_dim as u32, 1, 1);
-
-                pass.set_pipeline(&self.pipe_swiglu);
-                pass.set_bind_group(0, &self.bg_swiglu, &[]);
-                pass.dispatch_workgroups(hid_groups, 1, 1);
-
-                // 8. Down projection + Residual add
-                pass.set_pipeline(&self.pipe_matvec);
-                pass.set_bind_group(0, &layer.bg_w_down, &[]);
-                pass.dispatch_workgroups(self.dim as u32, 1, 1);
-
-                pass.set_pipeline(&self.pipe_vec_add);
-                pass.set_bind_group(0, &self.bg_add_xb, &[]);
-                pass.dispatch_workgroups(dim_groups, 1, 1);
-            }
-
-            // 9. Optional final RMSNorm + Output Classifier Head in the SAME pass!
             if self.n_gpu_layers == self.n_total_layers && self.has_output_head {
                 pass.set_pipeline(&self.pipe_rmsnorm);
                 pass.set_bind_group(0, self.bg_out_norm.as_ref().unwrap(), &[]);
                 pass.dispatch_workgroups(1, 1, 1);
 
-                pass.set_pipeline(&self.pipe_matvec);
-                pass.set_bind_group(0, self.bg_out_proj.as_ref().unwrap(), &[]);
-                pass.dispatch_workgroups(self.vocab_size as u32, 1, 1);
+                self.dispatch_quant(&mut pass, self.out_proj.as_ref().unwrap(), self.vocab_size);
             }
         }
 
@@ -468,46 +564,6 @@ impl GpuEngine {
     }
 }
 
-/// Repacks a GGUF `Q8_0` tensor into Structure-of-Arrays (SoA) layout for 100%
-/// coalesced GDDR5 warp reads:
-///   - First `n_blocks` u32s: all `f32` block scales
-///   - Next `n_blocks * 8` u32s: all packed `i8` quants (contiguous, no scale gaps!)
-fn upload_q8_matrix(
-    device: &wgpu::Device,
-    raw: &[u8],
-    dtype: GgmlType,
-    vram_bytes: &mut usize,
-) -> Result<wgpu::Buffer, String> {
-    if dtype != GgmlType::Q8_0 {
-        return Err(format!(
-            "GPU shader currently supports Q8_0 weights (got {:?})",
-            dtype
-        ));
-    }
-    let n_blocks = raw.len() / 34;
-    let mut packed: Vec<u32> = Vec::with_capacity(n_blocks * 9);
-    // Region 1: all f32 scales
-    for block in raw.chunks_exact(34) {
-        let scale = f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
-        packed.push(scale.to_bits());
-    }
-    // Region 2: all packed i8 quants (8 contiguous u32 words per block)
-    for block in raw.chunks_exact(34) {
-        let q = &block[2..34];
-        for j in 0..8 {
-            let word = u32::from_le_bytes([q[j * 4], q[j * 4 + 1], q[j * 4 + 2], q[j * 4 + 3]]);
-            packed.push(word);
-        }
-    }
-    let byte_slice = u32_as_bytes(&packed);
-    *vram_bytes += byte_slice.len();
-    Ok(device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("q8_matrix_soa"),
-        contents: byte_slice,
-        usage: wgpu::BufferUsages::STORAGE,
-    }))
-}
-
 fn upload_f32_buf(device: &wgpu::Device, data: &[f32], vram_bytes: &mut usize) -> wgpu::Buffer {
     let bytes = f32_as_bytes(data);
     *vram_bytes += bytes.len();
@@ -524,14 +580,6 @@ fn make_uniform_u32(device: &wgpu::Device, label: &str, vals: &[u32; 4]) -> wgpu
         contents: u32_as_bytes(vals),
         usage: wgpu::BufferUsages::UNIFORM,
     })
-}
-
-fn make_matvec_uniform(device: &wgpu::Device, in_dim: usize, out_dim: usize) -> wgpu::Buffer {
-    make_uniform_u32(
-        device,
-        "u_matvec",
-        &[in_dim as u32, out_dim as u32, (in_dim / 32) as u32, 0],
-    )
 }
 
 fn make_4_bg(

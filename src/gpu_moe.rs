@@ -619,6 +619,7 @@ impl GpuMoeEngine {
         &mut self,
         x_in: &[f32],
         pos: usize,
+        need_logits: bool,
         x_out: &mut [f32],
         logits_out: &mut [f32],
         router_buf: &mut [f32],
@@ -866,7 +867,10 @@ impl GpuMoeEngine {
             }
         }
 
-        // --- Step E: Run Final RMSNorm + 50,304-row Q6_K Output Head right on GPU! ---
+        // --- Step E: Skip output head + readback during prompt prefill tokens 0..N-2! ---
+        if !need_logits {
+            return true;
+        }
         if self.has_gpu_output_head {
             let bl = self.buf_logits.as_ref().unwrap();
             let sl = self.stage_logits.as_ref().unwrap();
@@ -1073,7 +1077,9 @@ pub fn soa_packed_bytes(n_elems: usize, dtype: GgmlType) -> usize {
     let n_blocks = n_elems / 32;
     match dtype {
         GgmlType::Q4_0 => n_blocks * 5 * 4,
-        GgmlType::Q4_1 => n_blocks * 6 * 4,
+        GgmlType::Q4_1 | GgmlType::Q4_K => n_blocks * 6 * 4, // Q4_K unpacks losslessly into Q4_1 SoA!
+        GgmlType::Q8_0 => n_blocks * 9 * 4,
+        GgmlType::Q6_K => (n_elems / 16) * 5 * 4,
         other => panic!("Unsupported SoA dtype: {:?}", other),
     }
 }
@@ -1140,12 +1146,102 @@ pub fn pack_quant_into(raw: &[u8], dtype: GgmlType, out: &mut Vec<u32>) {
                 }
             }
         }
+        GgmlType::Q4_K => {
+            // Losslessly unpacks each 256-weight Q4_K super-block (144 bytes) into
+            // 8 standard 32-weight Q4_1 SoA sub-blocks `(d_s, -min_s)` + 4 u32 nibbles!
+            let n_super = raw.len() / 144;
+            let n_blocks = n_super * 8;
+            out.reserve(n_blocks * 6);
+            // Region 1: all (d_s, m_s) f32 pairs (8 sub-blocks per super-block)
+            for block in raw.chunks_exact(144) {
+                let d = f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
+                let dmin = f16_to_f32(u16::from_le_bytes([block[2], block[3]]));
+                let scales = &block[4..16];
+                for s in 0..8 {
+                    let (sc, m) = get_scale_min_k4_u8(s, scales);
+                    out.push((d * (sc as f32)).to_bits());
+                    out.push((-dmin * (m as f32)).to_bits());
+                }
+            }
+            // Region 2: packed 4-bit nibbles in Q4_1 order (low=0..16, high=16..32)
+            for block in raw.chunks_exact(144) {
+                let qs = &block[16..144];
+                for j in 0..4 {
+                    let q = &qs[j * 32..(j + 1) * 32];
+                    // Sub-block 2*j uses low nibbles of q[0..32]
+                    let mut b_lo = [0u8; 16];
+                    // Sub-block 2*j+1 uses high nibbles of q[0..32]
+                    let mut b_hi = [0u8; 16];
+                    for l in 0..16 {
+                        b_lo[l] = (q[l] & 0x0F) | ((q[l + 16] & 0x0F) << 4);
+                        b_hi[l] = (q[l] >> 4) | ((q[l + 16] >> 4) << 4);
+                    }
+                    for w in 0..4 {
+                        out.push(u32::from_le_bytes([
+                            b_lo[w * 4],
+                            b_lo[w * 4 + 1],
+                            b_lo[w * 4 + 2],
+                            b_lo[w * 4 + 3],
+                        ]));
+                    }
+                    for w in 0..4 {
+                        out.push(u32::from_le_bytes([
+                            b_hi[w * 4],
+                            b_hi[w * 4 + 1],
+                            b_hi[w * 4 + 2],
+                            b_hi[w * 4 + 3],
+                        ]));
+                    }
+                }
+            }
+        }
+        GgmlType::Q6_K => {
+            let n_super = raw.len() / 210;
+            out.reserve(n_super * (16 + 64));
+            for block in raw.chunks_exact(210) {
+                let sc_all = &block[192..208];
+                let d = f16_to_f32(u16::from_le_bytes([block[208], block[209]]));
+                for &s in sc_all {
+                    out.push((d * (s as i8 as f32)).to_bits());
+                }
+            }
+            let mut q256 = [0u8; 256];
+            for block in raw.chunks_exact(210) {
+                let ql_all = &block[0..128];
+                let qh_all = &block[128..192];
+                for half in 0..2 {
+                    let ql = &ql_all[half * 64..(half + 1) * 64];
+                    let qh = &qh_all[half * 32..(half + 1) * 32];
+                    let dst = &mut q256[half * 128..(half + 1) * 128];
+                    for l in 0..32 {
+                        dst[l] = (((ql[l] & 0x0F) | (((qh[l] >> 0) & 3) << 4)) as i32 - 32) as i8 as u8;
+                        dst[l + 32] = (((ql[l + 32] & 0x0F) | (((qh[l] >> 2) & 3) << 4)) as i32 - 32) as i8 as u8;
+                        dst[l + 64] = (((ql[l] >> 4) | (((qh[l] >> 4) & 3) << 4)) as i32 - 32) as i8 as u8;
+                        dst[l + 96] = (((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4)) as i32 - 32) as i8 as u8;
+                    }
+                }
+                for chunk in q256.chunks_exact(4) {
+                    out.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+                }
+            }
+        }
         GgmlType::F32 => {
             for chunk in raw.chunks_exact(4) {
                 out.push(u32::from_le_bytes(chunk.try_into().unwrap()));
             }
         }
         other => panic!("Unsupported GPU MoE dtype: {:?}", other),
+    }
+}
+
+#[inline(always)]
+fn get_scale_min_k4_u8(j: usize, scales: &[u8]) -> (u8, u8) {
+    if j < 4 {
+        (scales[j] & 63, scales[j + 4] & 63)
+    } else {
+        let sc = (scales[j + 4] & 0x0F) | ((scales[j - 4] >> 6) << 4);
+        let m = (scales[j + 4] >> 4) | ((scales[j] >> 6) << 4);
+        (sc, m)
     }
 }
 
