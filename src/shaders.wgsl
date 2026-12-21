@@ -216,10 +216,13 @@ fn pos_kv_u32_idx(pos: u32, kv_dim: u32, pair_idx: u32) -> u32 {
 @group(0) @binding(4) var<storage, read> attn_v_cache: array<u32>;
 @group(0) @binding(5) var<storage, read_write> attn_out: array<f32>;
 
-var<workgroup> s_q: array<f32, 128>;
-var<workgroup> s_att: array<f32, 3072>;
+var<workgroup> s_q: array<f32, 256>;
+var<workgroup> s_scores: array<f32, 64>;
 var<workgroup> s_red: array<f32, 64>;
+var<workgroup> s_out: array<f32, 256>;
 
+// Online-Softmax Tiled FlashAttention (BC = 64):
+// O(1) shared memory (2.5 KB total!), ZERO sequence-length cap (8K/16K/32K+!).
 @compute @workgroup_size(64)
 fn gqa_attention(
     @builtin(workgroup_id) wid: vec3<u32>,
@@ -231,82 +234,89 @@ fn gqa_attention(
     let half_d = head_dim >> 1u;
     let kv_half = attn_cfg.kv_dim >> 1u;
     let kv_head = h / attn_cfg.kv_mul;
-    let pos = attn_pos.pos;
-    let seq_len = pos + 1u;
-
-    // Load this head's Query vector into fast workgroup shared memory.
+    let seq_len = attn_pos.pos + 1u;
     let q_base = h * head_dim;
+    let kv_head_half = kv_head * half_d;
+
     for (var d = lid; d < head_dim; d += 64u) {
         s_q[d] = attn_q[q_base + d];
+        s_out[d] = 0.0;
     }
     workgroupBarrier();
 
-    // Pass 1: Compute attention scores using packed f16 K cache (2x less VRAM bandwidth!)
-    var local_max: f32 = -3.402823e+38;
-    let kv_head_half = kv_head * half_d;
-    for (var t = lid; t < seq_len; t += 64u) {
-        let k_base = t * kv_half + kv_head_half;
-        var score: f32 = 0.0;
-        for (var d = 0u; d < half_d; d += 1u) {
-            let kv = unpack2x16float(attn_k_cache[k_base + d]);
-            score += s_q[d * 2u] * kv.x + s_q[d * 2u + 1u] * kv.y;
+    var running_max: f32 = -3.402823e+38;
+    var running_sum: f32 = 0.0;
+
+    for (var tile_start = 0u; tile_start < seq_len; tile_start += 64u) {
+        let t = tile_start + lid;
+        var score: f32 = -3.402823e+38;
+        if (t < seq_len) {
+            let k_base = t * kv_half + kv_head_half;
+            var dot_qk: f32 = 0.0;
+            for (var d = 0u; d < half_d; d += 1u) {
+                let kv = unpack2x16float(attn_k_cache[k_base + d]);
+                dot_qk += s_q[d * 2u] * kv.x + s_q[d * 2u + 1u] * kv.y;
+            }
+            score = dot_qk * attn_cfg.inv_sqrt_d;
         }
-        score *= attn_cfg.inv_sqrt_d;
-        s_att[t] = score;
-        local_max = max(local_max, score);
-    }
+        s_scores[lid] = score;
+        s_red[lid] = score;
+        workgroupBarrier();
 
-    // Reduce max score across all 64 threads for numerically stable softmax.
-    s_red[lid] = local_max;
-    workgroupBarrier();
-    if (lid < 32u) { s_red[lid] = max(s_red[lid], s_red[lid + 32u]); }
-    workgroupBarrier();
-    if (lid < 16u) { s_red[lid] = max(s_red[lid], s_red[lid + 16u]); }
-    workgroupBarrier();
-    if (lid < 8u)  { s_red[lid] = max(s_red[lid], s_red[lid + 8u]); }
-    workgroupBarrier();
-    if (lid < 4u)  { s_red[lid] = max(s_red[lid], s_red[lid + 4u]); }
-    workgroupBarrier();
-    if (lid < 2u)  { s_red[lid] = max(s_red[lid], s_red[lid + 2u]); }
-    workgroupBarrier();
-    let max_val = max(s_red[0], s_red[1]);
-    workgroupBarrier();
+        if (lid < 32u) { s_red[lid] = max(s_red[lid], s_red[lid + 32u]); }
+        workgroupBarrier();
+        if (lid < 16u) { s_red[lid] = max(s_red[lid], s_red[lid + 16u]); }
+        workgroupBarrier();
+        if (lid < 8u)  { s_red[lid] = max(s_red[lid], s_red[lid + 8u]); }
+        workgroupBarrier();
+        if (lid < 4u)  { s_red[lid] = max(s_red[lid], s_red[lid + 4u]); }
+        workgroupBarrier();
+        if (lid < 2u)  { s_red[lid] = max(s_red[lid], s_red[lid + 2u]); }
+        workgroupBarrier();
+        let tile_max = max(s_red[0], s_red[1]);
+        let new_max = max(running_max, tile_max);
+        let rescale = exp(running_max - new_max);
+        workgroupBarrier();
 
-    // Pass 2: Exponentiate and sum for softmax normalization.
-    var local_sum: f32 = 0.0;
-    for (var t = lid; t < seq_len; t += 64u) {
-        let w = exp(s_att[t] - max_val);
-        s_att[t] = w;
-        local_sum += w;
-    }
-
-    s_red[lid] = local_sum;
-    workgroupBarrier();
-    if (lid < 32u) { s_red[lid] += s_red[lid + 32u]; }
-    workgroupBarrier();
-    if (lid < 16u) { s_red[lid] += s_red[lid + 16u]; }
-    workgroupBarrier();
-    if (lid < 8u)  { s_red[lid] += s_red[lid + 8u]; }
-    workgroupBarrier();
-    if (lid < 4u)  { s_red[lid] += s_red[lid + 4u]; }
-    workgroupBarrier();
-    if (lid < 2u)  { s_red[lid] += s_red[lid + 2u]; }
-    workgroupBarrier();
-    let inv_sum = 1.0 / (s_red[0] + s_red[1]);
-
-    for (var t = lid; t < seq_len; t += 64u) {
-        s_att[t] *= inv_sum;
-    }
-    workgroupBarrier();
-
-    // Pass 3: Weighted sum of past Value vectors -> attn_out (coalesced across d!)
-    for (var d = lid; d < half_d; d += 64u) {
-        var acc = vec2<f32>(0.0, 0.0);
-        for (var t = 0u; t < seq_len; t += 1u) {
-            acc += s_att[t] * unpack2x16float(attn_v_cache[t * kv_half + kv_head_half + d]);
+        var p: f32 = 0.0;
+        if (t < seq_len) {
+            p = exp(s_scores[lid] - new_max);
         }
-        attn_out[q_base + d * 2u] = acc.x;
-        attn_out[q_base + d * 2u + 1u] = acc.y;
+        s_scores[lid] = p;
+        s_red[lid] = p;
+        workgroupBarrier();
+
+        if (lid < 32u) { s_red[lid] += s_red[lid + 32u]; }
+        workgroupBarrier();
+        if (lid < 16u) { s_red[lid] += s_red[lid + 16u]; }
+        workgroupBarrier();
+        if (lid < 8u)  { s_red[lid] += s_red[lid + 8u]; }
+        workgroupBarrier();
+        if (lid < 4u)  { s_red[lid] += s_red[lid + 4u]; }
+        workgroupBarrier();
+        if (lid < 2u)  { s_red[lid] += s_red[lid + 2u]; }
+        workgroupBarrier();
+        let tile_sum = s_red[0] + s_red[1];
+        let tile_len = min(64u, seq_len - tile_start);
+
+        for (var d = lid; d < half_d; d += 64u) {
+            var acc = vec2<f32>(s_out[d * 2u], s_out[d * 2u + 1u]) * rescale;
+            for (var k = 0u; k < tile_len; k += 1u) {
+                let tk = tile_start + k;
+                acc += s_scores[k] * unpack2x16float(attn_v_cache[tk * kv_half + kv_head_half + d]);
+            }
+            s_out[d * 2u] = acc.x;
+            s_out[d * 2u + 1u] = acc.y;
+        }
+        workgroupBarrier();
+
+        running_max = new_max;
+        running_sum = running_sum * rescale + tile_sum;
+    }
+
+    let inv_sum = 1.0 / max(running_sum, 1e-12);
+    for (var d = lid; d < head_dim; d += 64u) {
+        attn_out[q_base + d] = s_out[d] * inv_sum;
     }
 }
 
@@ -1125,7 +1135,7 @@ fn rope_neox_batch_and_kv_write(
 }
 
 // -----------------------------------------------------------------------------
-// B7. Batched Causal GQA Attention (`wid.x = head`, `wid.y = token t in batch`)
+// B7. Batched Causal FlashAttention (`wid.x = head`, `wid.y = token t in batch`)
 // -----------------------------------------------------------------------------
 @compute @workgroup_size(64)
 fn gqa_attention_batch(
@@ -1141,75 +1151,88 @@ fn gqa_attention_batch(
     let q_dim = attn_cfg.n_heads * head_dim;
     let kv_head = h / attn_cfg.kv_mul;
     let seq_len = attn_pos.pos + tok_t + 1u;
-
     let q_base = tok_t * q_dim + h * head_dim;
+    let kv_head_half = kv_head * half_d;
+
     for (var d = lid; d < head_dim; d += 64u) {
         s_q[d] = attn_q[q_base + d];
+        s_out[d] = 0.0;
     }
     workgroupBarrier();
 
-    var local_max: f32 = -3.402823e+38;
-    let kv_head_half = kv_head * half_d;
-    for (var t = lid; t < seq_len; t += 64u) {
-        let k_base = t * kv_half + kv_head_half;
-        var score: f32 = 0.0;
-        for (var d = 0u; d < half_d; d += 1u) {
-            let kv = unpack2x16float(attn_k_cache[k_base + d]);
-            score += s_q[d * 2u] * kv.x + s_q[d * 2u + 1u] * kv.y;
+    var running_max: f32 = -3.402823e+38;
+    var running_sum: f32 = 0.0;
+
+    for (var tile_start = 0u; tile_start < seq_len; tile_start += 64u) {
+        let t = tile_start + lid;
+        var score: f32 = -3.402823e+38;
+        if (t < seq_len) {
+            let k_base = t * kv_half + kv_head_half;
+            var dot_qk: f32 = 0.0;
+            for (var d = 0u; d < half_d; d += 1u) {
+                let kv = unpack2x16float(attn_k_cache[k_base + d]);
+                dot_qk += s_q[d * 2u] * kv.x + s_q[d * 2u + 1u] * kv.y;
+            }
+            score = dot_qk * attn_cfg.inv_sqrt_d;
         }
-        score *= attn_cfg.inv_sqrt_d;
-        s_att[t] = score;
-        local_max = max(local_max, score);
-    }
+        s_scores[lid] = score;
+        s_red[lid] = score;
+        workgroupBarrier();
 
-    s_red[lid] = local_max;
-    workgroupBarrier();
-    if (lid < 32u) { s_red[lid] = max(s_red[lid], s_red[lid + 32u]); }
-    workgroupBarrier();
-    if (lid < 16u) { s_red[lid] = max(s_red[lid], s_red[lid + 16u]); }
-    workgroupBarrier();
-    if (lid < 8u)  { s_red[lid] = max(s_red[lid], s_red[lid + 8u]); }
-    workgroupBarrier();
-    if (lid < 4u)  { s_red[lid] = max(s_red[lid], s_red[lid + 4u]); }
-    workgroupBarrier();
-    if (lid < 2u)  { s_red[lid] = max(s_red[lid], s_red[lid + 2u]); }
-    workgroupBarrier();
-    let max_val = max(s_red[0], s_red[1]);
-    workgroupBarrier();
+        if (lid < 32u) { s_red[lid] = max(s_red[lid], s_red[lid + 32u]); }
+        workgroupBarrier();
+        if (lid < 16u) { s_red[lid] = max(s_red[lid], s_red[lid + 16u]); }
+        workgroupBarrier();
+        if (lid < 8u)  { s_red[lid] = max(s_red[lid], s_red[lid + 8u]); }
+        workgroupBarrier();
+        if (lid < 4u)  { s_red[lid] = max(s_red[lid], s_red[lid + 4u]); }
+        workgroupBarrier();
+        if (lid < 2u)  { s_red[lid] = max(s_red[lid], s_red[lid + 2u]); }
+        workgroupBarrier();
+        let tile_max = max(s_red[0], s_red[1]);
+        let new_max = max(running_max, tile_max);
+        let rescale = exp(running_max - new_max);
+        workgroupBarrier();
 
-    var local_sum: f32 = 0.0;
-    for (var t = lid; t < seq_len; t += 64u) {
-        let w = exp(s_att[t] - max_val);
-        s_att[t] = w;
-        local_sum += w;
-    }
-
-    s_red[lid] = local_sum;
-    workgroupBarrier();
-    if (lid < 32u) { s_red[lid] += s_red[lid + 32u]; }
-    workgroupBarrier();
-    if (lid < 16u) { s_red[lid] += s_red[lid + 16u]; }
-    workgroupBarrier();
-    if (lid < 8u)  { s_red[lid] += s_red[lid + 8u]; }
-    workgroupBarrier();
-    if (lid < 4u)  { s_red[lid] += s_red[lid + 4u]; }
-    workgroupBarrier();
-    if (lid < 2u)  { s_red[lid] += s_red[lid + 2u]; }
-    workgroupBarrier();
-    let inv_sum = 1.0 / (s_red[0] + s_red[1]);
-
-    for (var t = lid; t < seq_len; t += 64u) {
-        s_att[t] *= inv_sum;
-    }
-    workgroupBarrier();
-
-    for (var d = lid; d < half_d; d += 64u) {
-        var acc = vec2<f32>(0.0, 0.0);
-        for (var t = 0u; t < seq_len; t += 1u) {
-            acc += s_att[t] * unpack2x16float(attn_v_cache[t * kv_half + kv_head_half + d]);
+        var p: f32 = 0.0;
+        if (t < seq_len) {
+            p = exp(s_scores[lid] - new_max);
         }
-        attn_out[q_base + d * 2u] = acc.x;
-        attn_out[q_base + d * 2u + 1u] = acc.y;
+        s_scores[lid] = p;
+        s_red[lid] = p;
+        workgroupBarrier();
+
+        if (lid < 32u) { s_red[lid] += s_red[lid + 32u]; }
+        workgroupBarrier();
+        if (lid < 16u) { s_red[lid] += s_red[lid + 16u]; }
+        workgroupBarrier();
+        if (lid < 8u)  { s_red[lid] += s_red[lid + 8u]; }
+        workgroupBarrier();
+        if (lid < 4u)  { s_red[lid] += s_red[lid + 4u]; }
+        workgroupBarrier();
+        if (lid < 2u)  { s_red[lid] += s_red[lid + 2u]; }
+        workgroupBarrier();
+        let tile_sum = s_red[0] + s_red[1];
+        let tile_len = min(64u, seq_len - tile_start);
+
+        for (var d = lid; d < half_d; d += 64u) {
+            var acc = vec2<f32>(s_out[d * 2u], s_out[d * 2u + 1u]) * rescale;
+            for (var k = 0u; k < tile_len; k += 1u) {
+                let tk = tile_start + k;
+                acc += s_scores[k] * unpack2x16float(attn_v_cache[tk * kv_half + kv_head_half + d]);
+            }
+            s_out[d * 2u] = acc.x;
+            s_out[d * 2u + 1u] = acc.y;
+        }
+        workgroupBarrier();
+
+        running_max = new_max;
+        running_sum = running_sum * rescale + tile_sum;
+    }
+
+    let inv_sum = 1.0 / max(running_sum, 1e-12);
+    for (var d = lid; d < head_dim; d += 64u) {
+        attn_out[q_base + d] = s_out[d] * inv_sum;
     }
 }
 

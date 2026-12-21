@@ -430,3 +430,32 @@ In v0.4.0 we attacked the three remaining GPU hardware bottlenecks — **quantiz
 - **How it works:** Added `GpuEngine::forward_batch_logits` to verify `[cur_tok, draft_0..draft_{K-1}]` (`K + 1` tokens) in **ONE single batched GPU forward pass** of the target model (reading the target model's weights once for all `K + 1` tokens).
 - **O(1) KV Cache Rollback:** Because our GPU KV cache is explicitly indexed by `pos`, rejecting mismatched draft tokens requires zero memory copying — the next step simply overwrites the rejected positions.
 - **Verified:** Self-drafting `TinyLlama-1.1B` (`k = 4`) achieved **100.0% acceptance (`52/52` drafted)**, **`4.92` tokens per target pass** (64 bit-exact tokens from just 13 target passes!).
+
+
+---
+
+## Milestone 11 (v1.2.0): GPU-Side Argmax, Register-Pinned Batch MatMul, Embeddings & JSON Mode
+
+### Why Speculative Decoding Needed GPU-Side Argmax
+- On large-vocabulary models like Qwen2.5 (`vocab_size = 151,936`), copying `5 × 151,936 × 4 = 3.04 MB` of `f32` logits over PCIe per verification step (plus `4 × 608 KB` for the draft model) stalled the GPU pipeline.
+- **2-Stage GPU Argmax (`argmax_stage1` + `argmax_stage2` in `src/shaders.wgsl`):** Reduces `vocab_size` → 64 partial `(val, idx)` pairs → 1 exact tie-broken `u32` token ID per batch item. Total PCIe readback dropped from **3.04 MB → 20 bytes**!
+- **Eliminating NVIDIA Register Spills:** Replacing dynamically indexed `var acc = array<f32, 8>` with 8 explicit scalar registers (`a0..a7`) and a 6-barrier parallel reduction cut speculative decode time by **30.1%** (`8.69 s → 6.67 s`).
+- **Agent & Developer APIs (`src/server.rs`):**
+  - `POST /v1/embeddings`: Runs batched GPU prefill + final-layer RMSNorm (`GpuEngine::run_hidden`) and L2-normalizes the `dim`-element vector so cosine similarity is a dot product.
+  - **JSON Mode (`response_format: { "type": "json_object" }`):** Constrains token 0 to `{`, tracks string/escape state & brace depth live, and halts at the exact closing `}`.
+
+---
+
+## Milestone 12 (v2.0.0): Online-Softmax FlashAttention, OpenAI Tool Calling & Live Model Switching
+
+### 1. Online-Softmax Tiled FlashAttention (`BC = 64`)
+- Previously, `gqa_attention` and `gqa_attention_batch` allocated `var<workgroup> s_att: array<f32, 3072>` (12 KB of workgroup shared memory), hard-capping context length at 3,072 tokens.
+- In `v2.0.0`, both single-token and batched attention use **Online-Softmax Tiled FlashAttention** (`BC = 64` KV positions per tile), maintaining `(running_max, running_sum, s_out[head_dim])` across tiles:
+  - Workgroup shared memory dropped from **13 KB → 2.5 KB** (`O(1)` memory regardless of sequence length!).
+  - Supports **8K–16K+ token context** automatically on GPU models (clamped cleanly to available VRAM).
+
+### 2. OpenAI-Compatible Tool / Function Calling
+- `POST /v1/chat/completions` accepts standard `"tools": [...]` definitions, injects `<tool_call>` instructions, and parses model tool calls into OpenAI-spec `finish_reason: "tool_calls"` + `message.tool_calls` responses.
+
+### 3. One-Click Live Model Switching (`POST /v1/models/switch`)
+- `ssdllm serve` binds its `TcpListener` once outside a safe reload loop. Picking another `.gguf` in the Web UI header dropdown triggers `POST /v1/models/switch`, cleanly drops the previous model & VRAM buffers (zero `unsafe`, zero leaks), loads the new model, and resumes serving on the same port.

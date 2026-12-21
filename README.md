@@ -79,10 +79,17 @@ cargo test
 # 6. Interactive multi-turn chat (persistent KV cache + batched prefill!)
 .\target\release\ssdllm.exe chat models\OLMoE-1B-7B-0924-Instruct-Q4_0.gguf --gpu-layers 16
 
-# 6. Built-in Pro Browser Chat UI + OpenAI-compatible HTTP server (Prefix KV Cache, Embeddings, JSON Mode!)
+# 6. Built-in Pro Browser Chat UI + OpenAI-compatible HTTP server (v2.0.0!)
 .\target\release\ssdllm.exe serve models\Qwen2.5-3B-Instruct-Q4_K_M.gguf --gpu-layers 36 --port 8080
-# Open http://127.0.0.1:8080 (Stop button, Copy code, collapsible <think>, saved history, JSON toggle!)
-# Endpoints: GET /v1/models, POST /v1/chat/completions (SSE + JSON mode), POST /v1/completions, POST /v1/embeddings
+# Open http://127.0.0.1:8080
+# Features: Stop button (halts GPU!), Copy code blocks, collapsible <think>, saved chat history,
+#           one-click Live Model Switching, JSON Mode toggle, Prefix KV Cache, and FlashAttention (8K+ ctx)!
+# API Endpoints:
+#   GET  /v1/models            (active model + auto-discovered local .gguf models)
+#   POST /v1/models/switch     ({"model":"TinyLlama-1.1B.gguf"} — live VRAM hot-swap!)
+#   POST /v1/chat/completions  (SSE streaming, JSON mode, OpenAI Tool/Function Calling!)
+#   POST /v1/completions
+#   POST /v1/embeddings        (L2-normalized GPU hidden-state embeddings!)
 
 # 7. Download any GGUF model from Hugging Face in one command
 .\target\release\ssdllm.exe pull bartowski/Llama-3.2-3B-Instruct-GGUF Llama-3.2-3B-Instruct-Q4_K_M.gguf

@@ -427,11 +427,11 @@ impl GpuEngine {
             Ok(QuantBinding { bg, bg_batch, w_buf, u_mv, pipe })
         };
 
-        // Packed f16 GPU KV cache (2 bytes/elem -> 2x longer context in same VRAM!)
+        // Packed f16 GPU KV cache + FlashAttention (O(1) shared mem -> up to 16K context!)
         let bytes_per_pos = n_gpu_layers.max(1) * kv_dim * 2 * 2;
         let max_kv_seq = (256 * 1024 * 1024 / bytes_per_pos.max(1))
             .clamp(512, cfg.max_seq_len)
-            .min(3072);
+            .min(16384);
         let kv_cache_u32s = (max_kv_seq * kv_dim) / 2;
 
         let mut layers = Vec::with_capacity(n_gpu_layers);

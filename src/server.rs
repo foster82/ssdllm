@@ -40,44 +40,49 @@ pub trait ServeBackend {
     fn embed(&mut self, text: &str) -> (Vec<f32>, usize);
 }
 
-/// Starts a blocking HTTP/1.1 server on `127.0.0.1:<port>`.
-///
-/// Serves both the built-in Browser Chat UI (`GET /`) and OpenAI-compatible APIs!
+/// Serves HTTP/1.1 requests on an already-bound `TcpListener` until a
+/// `POST /v1/models/switch` request arrives (returning `Ok(Some(new_model_name))`).
 pub fn run_http_server<B: ServeBackend>(
-    port: u16,
+    listener: &TcpListener,
     model_name: &str,
     available_models: &[String],
     chat_template: ChatTemplate,
     no_think: bool,
     backend: &mut B,
-) -> Result<(), String> {
-    let addr = format!("127.0.0.1:{port}");
-    let listener =
-        TcpListener::bind(&addr).map_err(|e| format!("Failed to bind {addr}: {e}"))?;
-    println!("=== ssdllm Web UI + OpenAI API Server (Template: {chat_template:?} | Prefix KV Cache!) ===");
+) -> Result<Option<String>, String> {
+    let addr = listener
+        .local_addr()
+        .map(|a| a.to_string())
+        .unwrap_or_else(|_| "127.0.0.1".to_string());
+    println!("=== ssdllm Web UI + OpenAI API Server (Model: {model_name} | Template: {chat_template:?} | Prefix KV Cache!) ===");
     println!("Web Chat UI: http://{addr}");
     println!("Endpoints:");
     println!("  GET  http://{addr}/                     (Built-in Pro Browser Chat UI!)");
     println!("  GET  http://{addr}/v1/models");
-    println!("  POST http://{addr}/v1/chat/completions  (SSE streaming + JSON mode!)");
+    println!("  POST http://{addr}/v1/models/switch     (Live hot-swap to another local .gguf!)");
+    println!("  POST http://{addr}/v1/chat/completions  (SSE + JSON mode + Tool Calling!)");
     println!("  POST http://{addr}/v1/completions");
     println!("  POST http://{addr}/v1/embeddings        (L2-normalized hidden-state embeddings!)");
     println!("Press Ctrl+C to stop.");
 
     for stream in listener.incoming() {
         match stream {
-            Ok(s) => handle_connection(
-                s,
-                model_name,
-                available_models,
-                chat_template,
-                no_think,
-                backend,
-            ),
+            Ok(s) => {
+                if let Some(next_model) = handle_connection(
+                    s,
+                    model_name,
+                    available_models,
+                    chat_template,
+                    no_think,
+                    backend,
+                ) {
+                    return Ok(Some(next_model));
+                }
+            }
             Err(e) => eprintln!("Connection error: {e}"),
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 fn handle_connection<B: ServeBackend>(
@@ -87,19 +92,19 @@ fn handle_connection<B: ServeBackend>(
     chat_template: ChatTemplate,
     no_think: bool,
     backend: &mut B,
-) {
+) -> Option<String> {
     let mut reader = BufReader::new(match stream.try_clone() {
         Ok(c) => c,
-        Err(_) => return,
+        Err(_) => return None,
     });
 
     let mut req_line = String::new();
     if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
-        return;
+        return None;
     }
     let parts: Vec<&str> = req_line.split_whitespace().collect();
     if parts.len() < 2 {
-        return;
+        return None;
     }
     let method = parts[0];
     let path = parts[1];
@@ -119,13 +124,13 @@ fn handle_connection<B: ServeBackend>(
 
     let mut body_bytes = vec![0u8; content_len];
     if content_len > 0 && reader.read_exact(&mut body_bytes).is_err() {
-        return;
+        return None;
     }
     let body = String::from_utf8_lossy(&body_bytes);
 
     if method == "OPTIONS" {
         send_response(&mut stream, "204 No Content", "");
-        return;
+        return None;
     }
 
     let now = SystemTime::now()
@@ -161,6 +166,29 @@ fn handle_connection<B: ServeBackend>(
             let resp = format!(r#"{{"object":"list","data":[{}]}}"#, items.join(","));
             send_response(&mut stream, "200 OK", &resp);
         }
+        ("POST", "/v1/models/switch") => {
+            let requested = extract_json_string(&body, "model").unwrap_or_default();
+            if requested.is_empty()
+                || requested.contains('/')
+                || requested.contains('\\')
+                || requested.contains("..")
+                || !available_models.iter().any(|m| m == &requested)
+            {
+                send_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    r#"{"error":{"message":"Requested model not found in local models directory."}}"#,
+                );
+                return None;
+            }
+            let resp = format!(
+                r#"{{"status":"switching","model":"{}"}}"#,
+                json_escape(&requested)
+            );
+            send_response(&mut stream, "200 OK", &resp);
+            println!("[POST /v1/models/switch] Hot-swapping model -> {requested}");
+            return Some(requested);
+        }
         ("POST", "/v1/embeddings") => {
             let inputs = extract_embedding_inputs(&body);
             if inputs.is_empty() {
@@ -169,7 +197,7 @@ fn handle_connection<B: ServeBackend>(
                     "400 Bad Request",
                     r#"{"error":{"message":"Missing 'input' string or array in /v1/embeddings request."}}"#,
                 );
-                return;
+                return None;
             }
             let t0 = std::time::Instant::now();
             let mut data_items = Vec::with_capacity(inputs.len());
@@ -206,7 +234,15 @@ fn handle_connection<B: ServeBackend>(
             let req_no_think = extract_json_bool(&body, "no_think").unwrap_or(no_think);
             let json_mode = extract_json_bool(&body, "json_mode").unwrap_or(false)
                 || body.contains("\"json_object\"");
-            let prompt = extract_chat_prompt(&body, chat_template, req_no_think, json_mode);
+            let tools_json = extract_json_array_raw(&body, "tools");
+            let has_tools = tools_json.is_some();
+            let prompt = extract_chat_prompt(
+                &body,
+                chat_template,
+                req_no_think,
+                json_mode,
+                tools_json.as_deref(),
+            );
             let max_tokens = extract_json_usize(&body, "max_tokens").unwrap_or(256);
             let temp = extract_json_f32(&body, "temperature").unwrap_or(0.7);
             let is_stream = extract_json_bool(&body, "stream").unwrap_or(false);
@@ -249,8 +285,9 @@ fn handle_connection<B: ServeBackend>(
                 let mut noop = |_: &str| true;
                 let res = backend.generate(&prompt, max_tokens, temp, json_mode, &mut noop);
                 println!(
-                    "[POST /v1/chat/completions{}] {} prompt ({} cached!) + {} gen toks in {:.2}s ({:.1} tok/s)",
+                    "[POST /v1/chat/completions{}{}] {} prompt ({} cached!) + {} gen toks in {:.2}s ({:.1} tok/s)",
                     if json_mode { " JSON" } else { "" },
+                    if has_tools { " TOOLS" } else { "" },
                     res.prompt_tokens,
                     res.prefix_cached,
                     res.gen_tokens,
@@ -258,16 +295,37 @@ fn handle_connection<B: ServeBackend>(
                     res.gen_tokens as f64 / res.secs.max(1e-6)
                 );
 
-                let resp = format!(
-                    r#"{{"id":"chatcmpl-{}","object":"chat.completion","created":{},"model":"{}","choices":[{{"index":0,"message":{{"role":"assistant","content":"{}"}},"finish_reason":"stop"}}],"usage":{{"prompt_tokens":{},"completion_tokens":{},"total_tokens":{}}}}}"#,
-                    now,
-                    now,
-                    json_escape(model_name),
-                    json_escape(res.reply.trim()),
-                    res.prompt_tokens,
-                    res.gen_tokens,
-                    res.prompt_tokens + res.gen_tokens
-                );
+                let resp = if has_tools {
+                    if let Some((fn_name, fn_args)) = parse_tool_call(&res.reply) {
+                        format!(
+                            r#"{{"id":"chatcmpl-{now}","object":"chat.completion","created":{now},"model":"{}","choices":[{{"index":0,"message":{{"role":"assistant","content":null,"tool_calls":[{{"id":"call_{now}","type":"function","function":{{"name":"{}","arguments":"{}"}}}}]}},"finish_reason":"tool_calls"}}],"usage":{{"prompt_tokens":{},"completion_tokens":{},"total_tokens":{}}}}}"#,
+                            json_escape(model_name),
+                            json_escape(&fn_name),
+                            json_escape(&fn_args),
+                            res.prompt_tokens,
+                            res.gen_tokens,
+                            res.prompt_tokens + res.gen_tokens
+                        )
+                    } else {
+                        format!(
+                            r#"{{"id":"chatcmpl-{now}","object":"chat.completion","created":{now},"model":"{}","choices":[{{"index":0,"message":{{"role":"assistant","content":"{}"}},"finish_reason":"stop"}}],"usage":{{"prompt_tokens":{},"completion_tokens":{},"total_tokens":{}}}}}"#,
+                            json_escape(model_name),
+                            json_escape(res.reply.trim()),
+                            res.prompt_tokens,
+                            res.gen_tokens,
+                            res.prompt_tokens + res.gen_tokens
+                        )
+                    }
+                } else {
+                    format!(
+                        r#"{{"id":"chatcmpl-{now}","object":"chat.completion","created":{now},"model":"{}","choices":[{{"index":0,"message":{{"role":"assistant","content":"{}"}},"finish_reason":"stop"}}],"usage":{{"prompt_tokens":{},"completion_tokens":{},"total_tokens":{}}}}}"#,
+                        json_escape(model_name),
+                        json_escape(res.reply.trim()),
+                        res.prompt_tokens,
+                        res.gen_tokens,
+                        res.prompt_tokens + res.gen_tokens
+                    )
+                };
                 send_response(&mut stream, "200 OK", &resp);
             }
         }
@@ -305,10 +363,11 @@ fn handle_connection<B: ServeBackend>(
             send_response(
                 &mut stream,
                 "404 Not Found",
-                r#"{"error":{"message":"Unknown endpoint. Use /, /v1/models, /v1/chat/completions, /v1/completions, or /v1/embeddings."}}"#,
+                r#"{"error":{"message":"Unknown endpoint. Use /, /v1/models, /v1/models/switch, /v1/chat/completions, /v1/completions, or /v1/embeddings."}}"#,
             );
         }
     }
+    None
 }
 
 fn extract_embedding_inputs(json: &str) -> Vec<String> {
@@ -434,6 +493,7 @@ fn extract_chat_prompt(
     template: ChatTemplate,
     no_think: bool,
     json_mode: bool,
+    tools_json: Option<&str>,
 ) -> String {
     let mut messages: Vec<(String, String)> = Vec::new();
     let mut slice = json;
@@ -448,6 +508,17 @@ fn extract_chat_prompt(
     }
     if messages.is_empty() {
         messages.push(("user".to_string(), "Hello!".to_string()));
+    }
+    if let Some(tools) = tools_json {
+        let tool_instr = format!(
+            "You have access to the following tools:\n{tools}\n\nTo call a tool, respond ONLY with:\n<tool_call>{{\"name\": \"<tool_name>\", \"arguments\": {{<args>}}}}</tool_call>\nIf no tool is needed, reply normally."
+        );
+        if messages.first().map(|(r, _)| r == "system").unwrap_or(false) {
+            messages[0].1.push_str("\n\n");
+            messages[0].1.push_str(&tool_instr);
+        } else {
+            messages.insert(0, ("system".to_string(), tool_instr));
+        }
     }
     if json_mode {
         let json_instr = "Respond ONLY with a valid JSON object. Do not include markdown fences or any text outside the JSON object.";
@@ -563,4 +634,83 @@ fn json_escape(s: &str) -> String {
         }
     }
     out
+}
+
+
+/// Extracts a raw balanced JSON array `[...]` for `"key": [...]` (used for `"tools"`).
+fn extract_json_array_raw(json: &str, key: &str) -> Option<String> {
+    let pat = format!("\"{key}\"");
+    let pos = json.find(&pat)?;
+    let rest = &json[pos + pat.len()..];
+    let colon = rest.find(':')?;
+    let after = rest[colon + 1..].trim_start();
+    if !after.starts_with('[') {
+        return None;
+    }
+    extract_balanced(after, '[', ']')
+}
+
+/// Extracts a balanced `{...}` or `[...]` slice respecting JSON string escapes.
+fn extract_balanced(s: &str, open: char, close: char) -> Option<String> {
+    let mut depth = 0i32;
+    let mut in_str = false;
+    let mut esc = false;
+    let mut start = None;
+    for (idx, ch) in s.char_indices() {
+        if esc {
+            esc = false;
+            continue;
+        }
+        if in_str {
+            if ch == '\\' {
+                esc = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        if ch == '"' {
+            in_str = true;
+        } else if ch == open {
+            if start.is_none() {
+                start = Some(idx);
+            }
+            depth += 1;
+        } else if ch == close {
+            depth -= 1;
+            if depth == 0 {
+                if let Some(st) = start {
+                    return Some(s[st..idx + ch.len_utf8()].to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Parses `<tool_call>{"name": "...", "arguments": {...}}</tool_call>` (or bare JSON tool call).
+fn parse_tool_call(reply: &str) -> Option<(String, String)> {
+    let body = if let Some(s) = reply.find("<tool_call>") {
+        let rest = &reply[s + 11..];
+        rest.find("</tool_call>").map(|e| &rest[..e]).unwrap_or(rest)
+    } else {
+        reply
+    };
+    let obj = extract_balanced(body, '{', '}')?;
+    let name = extract_json_string(&obj, "name")?;
+    let args = if let Some(pos) = obj.find("\"arguments\"") {
+        let rest = &obj[pos + 11..];
+        let colon = rest.find(':')?;
+        let after = rest[colon + 1..].trim_start();
+        if after.starts_with('{') {
+            extract_balanced(after, '{', '}').unwrap_or_else(|| "{}".to_string())
+        } else if let Some(s) = extract_json_string(&obj[pos..], "arguments") {
+            s
+        } else {
+            "{}".to_string()
+        }
+    } else {
+        "{}".to_string()
+    };
+    Some((name, args))
 }

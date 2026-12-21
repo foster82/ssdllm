@@ -294,6 +294,18 @@ fn main() {
         i += 1;
     }
 
+    // Bind HTTP listener ONCE before entering the reload loop (enables live model switching!)
+    let serve_listener = if cmd == Command::Serve {
+        let addr = format!("127.0.0.1:{port}");
+        Some(std::net::TcpListener::bind(&addr).unwrap_or_else(|e| {
+            eprintln!("Failed to bind {addr}: {e}");
+            std::process::exit(1);
+        }))
+    } else {
+        None
+    };
+
+    loop {
     // 1. Load model & tokenizer
     let t0 = Instant::now();
     let gguf = GgufFile::open(&model_path).unwrap_or_else(|e| {
@@ -301,7 +313,8 @@ fn main() {
         std::process::exit(1);
     });
     let tok = Tokenizer::from_gguf(&gguf).expect("Failed to load tokenizer");
-    let model = LlamaModel::from_gguf(&gguf, 2048).expect("Failed to load model");
+    let max_seq_cap = if gpu_layers > 0 { 8192 } else { 2048 };
+    let model = LlamaModel::from_gguf(&gguf, max_seq_cap).expect("Failed to load model");
     let mut state = RunState::new(&model.config);
     let cfg = &model.config;
 
@@ -860,16 +873,27 @@ fn main() {
             };
 
             let res = server::run_http_server(
-                port,
+                serve_listener.as_ref().unwrap(),
                 &model_name,
                 &available_models,
                 tok.chat_template,
                 no_think,
                 &mut backend,
             );
-            if let Err(e) = res {
-                eprintln!("Server error: {e}");
-                std::process::exit(1);
+            match res {
+                Ok(Some(next_file)) => {
+                    let parent = std::path::Path::new(&model_path)
+                        .parent()
+                        .unwrap_or_else(|| std::path::Path::new(""));
+                    model_path = parent.join(&next_file).to_string_lossy().into_owned();
+                    expert_pack = None;
+                    continue;
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    eprintln!("Server error: {e}");
+                    std::process::exit(1);
+                }
             }
         }
         Command::Chat => {
@@ -1357,5 +1381,7 @@ fn main() {
                 }
             }
         }
+    }
+    break;
     }
 }

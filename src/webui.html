@@ -259,7 +259,8 @@ function toggleSidebar() {
   document.getElementById("sidebar").classList.toggle("collapsed");
 }
 
-fetch("/v1/models").then(r => r.json()).then(d => {
+async function refreshModels() {
+  const d = await fetch("/v1/models").then(r => r.json());
   const sel = document.getElementById("model-select");
   sel.innerHTML = "";
   if (d.data && d.data.length) {
@@ -272,16 +273,45 @@ fetch("/v1/models").then(r => r.json()).then(d => {
       sel.appendChild(opt);
     }
   }
-}).catch(() => {});
+  return modelId;
+}
+refreshModels().catch(() => {});
 
-function onModelPick() {
+async function onModelPick() {
   const sel = document.getElementById("model-select");
-  if (sel.value === modelId) { hideToast(); return; }
-  toastCmd = `ssdllm serve models/${sel.value} --gpu-layers 99`;
-  document.getElementById("toast-msg").innerHTML =
-    `To switch to <b>${escapeHtml(sel.value)}</b>, restart server with: <code>${escapeHtml(toastCmd)}</code>`;
-  document.getElementById("toast").style.display = "flex";
-  sel.value = modelId;
+  const target = sel.value;
+  if (target === modelId) return;
+  sel.disabled = true;
+  document.getElementById("send-btn").disabled = true;
+  document.getElementById("st-state").textContent = `Switching to ${target}...`;
+  try {
+    const res = await fetch("/v1/models/switch", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ model: target })
+    });
+    if (!res.ok) throw new Error("Switch failed");
+    // Poll /v1/models until the new model finishes loading into VRAM
+    for (let i = 0; i < 60; i++) {
+      await new Promise(r => setTimeout(r, 500));
+      try {
+        const cur = await refreshModels();
+        if (cur === target) {
+          document.getElementById("st-state").textContent = "Ready";
+          document.getElementById("st-prefix").textContent = "—";
+          document.getElementById("st-cache").textContent = "Reloaded";
+          return;
+        }
+      } catch {}
+    }
+    document.getElementById("st-state").textContent = "Reload timeout";
+  } catch (e) {
+    document.getElementById("st-state").textContent = "Switch error";
+    sel.value = modelId;
+  } finally {
+    sel.disabled = false;
+    document.getElementById("send-btn").disabled = false;
+  }
 }
 function copyToastCmd() { navigator.clipboard?.writeText(toastCmd); }
 function hideToast() { document.getElementById("toast").style.display = "none"; }
