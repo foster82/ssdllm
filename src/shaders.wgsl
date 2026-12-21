@@ -350,7 +350,7 @@ fn vec_add(@builtin(global_invocation_id) gid: vec3<u32>) {
 //   [0 .. out_dim * n_blocks)                   : f32 scales (1 per 32 weights)
 //   [out_dim * n_blocks .. out_dim * n_blocks*5): u32 packed nibbles (8 weights/word)
 // Each word `w` holds 4 bytes; low nibbles = elems 0..16, high nibbles = elems 16..32.
-@compute @workgroup_size(128)
+@compute @workgroup_size(64)
 fn q4_0_matvec(
     @builtin(workgroup_id) wid: vec3<u32>,
     @builtin(local_invocation_id) lid_v: vec3<u32>,
@@ -363,15 +363,17 @@ fn q4_0_matvec(
 
     let n_blocks = mv_params.n_blocks;
     let n_words = n_blocks * 4u;
-    let row_scale_base = row * n_blocks;
-    let row_quant_base = mv_params.out_dim * n_blocks + row * n_words;
+    let row_scale_words = n_blocks >> 1u;
+    let row_scale_base = row * row_scale_words;
+    let row_quant_base = mv_params.out_dim * row_scale_words + row * n_words;
 
     var acc: f32 = 0.0;
-    for (var w = lid; w < n_words; w += 128u) {
+    for (var w = lid; w < n_words; w += 64u) {
         let b = w >> 2u;
         let sub = w & 3u;
         let packed = mv_w[row_quant_base + w];
-        let scale = bitcast<f32>(mv_w[row_scale_base + b]);
+        let s_pair = unpack2x16float(mv_w[row_scale_base + (b >> 1u)]);
+        let scale = select(s_pair.x, s_pair.y, (b & 1u) != 0u);
 
         let lo = vec4<f32>(
             f32((packed & 0xFu)) - 8.0,
@@ -393,8 +395,6 @@ fn q4_0_matvec(
 
     mv_shared[lid] = acc;
     workgroupBarrier();
-    if (lid < 64u) { mv_shared[lid] += mv_shared[lid + 64u]; }
-    workgroupBarrier();
     if (lid < 32u) { mv_shared[lid] += mv_shared[lid + 32u]; }
     workgroupBarrier();
     if (lid < 16u) { mv_shared[lid] += mv_shared[lid + 16u]; }
@@ -411,12 +411,9 @@ fn q4_0_matvec(
 }
 
 // -----------------------------------------------------------------------------
-// 8. Coalesced SoA Q4_1 Matrix-Vector Multiply (scale `d` + min `m` per block)
+// 8. Coalesced SoA Q4_1 Matrix-Vector Multiply (f16 scale `d` + min `m` per block)
 // -----------------------------------------------------------------------------
-// Memory layout in `mv_w`:
-//   [0 .. out_dim * n_blocks * 2)                   : (d_f32, m_f32) pairs
-//   [out_dim * n_blocks * 2 .. out_dim * n_blocks*6): u32 packed unsigned nibbles
-@compute @workgroup_size(128)
+@compute @workgroup_size(64)
 fn q4_1_matvec(
     @builtin(workgroup_id) wid: vec3<u32>,
     @builtin(local_invocation_id) lid_v: vec3<u32>,
@@ -429,17 +426,18 @@ fn q4_1_matvec(
 
     let n_blocks = mv_params.n_blocks;
     let n_words = n_blocks * 4u;
-    let row_scale_base = row * n_blocks * 2u;
-    let row_quant_base = mv_params.out_dim * n_blocks * 2u + row * n_words;
+    let row_scale_base = row * n_blocks;
+    let row_quant_base = mv_params.out_dim * n_blocks + row * n_words;
 
     var acc: f32 = 0.0;
     let ones = vec4<f32>(1.0, 1.0, 1.0, 1.0);
-    for (var w = lid; w < n_words; w += 128u) {
+    for (var w = lid; w < n_words; w += 64u) {
         let b = w >> 2u;
         let sub = w & 3u;
         let packed = mv_w[row_quant_base + w];
-        let d = bitcast<f32>(mv_w[row_scale_base + b * 2u]);
-        let m = bitcast<f32>(mv_w[row_scale_base + b * 2u + 1u]);
+        let dm = unpack2x16float(mv_w[row_scale_base + b]);
+        let d = dm.x;
+        let m = dm.y;
 
         let lo = vec4<f32>(
             f32((packed & 0xFu)),
@@ -460,8 +458,6 @@ fn q4_1_matvec(
     }
 
     mv_shared[lid] = acc;
-    workgroupBarrier();
-    if (lid < 64u) { mv_shared[lid] += mv_shared[lid + 64u]; }
     workgroupBarrier();
     if (lid < 32u) { mv_shared[lid] += mv_shared[lid + 32u]; }
     workgroupBarrier();
@@ -594,7 +590,7 @@ fn vec_add_scaled(@builtin(global_invocation_id) gid: vec3<u32>) {
 // -----------------------------------------------------------------------------
 // Supports vocabularies > 65,535 (e.g. Qwen3's 151,936 tokens!) via 2D dispatch:
 //   row = wid.y * 32768u + wid.x
-@compute @workgroup_size(128)
+@compute @workgroup_size(64)
 fn q6_k_matvec(
     @builtin(workgroup_id) wid: vec3<u32>,
     @builtin(local_invocation_id) lid_v: vec3<u32>,
@@ -607,13 +603,16 @@ fn q6_k_matvec(
 
     let n_sub = mv_params.n_blocks;
     let n_words = n_sub * 4u;
-    let row_scale_base = row * n_sub;
-    let row_quant_base = mv_params.out_dim * n_sub + row * n_words;
+    let row_scale_words = n_sub >> 1u;
+    let row_scale_base = row * row_scale_words;
+    let row_quant_base = mv_params.out_dim * row_scale_words + row * n_words;
 
     var acc: f32 = 0.0;
-    for (var w = lid; w < n_words; w += 128u) {
+    for (var w = lid; w < n_words; w += 64u) {
+        let sub = w >> 2u;
         let packed = bitcast<i32>(mv_w[row_quant_base + w]);
-        let scale = bitcast<f32>(mv_w[row_scale_base + (w >> 2u)]);
+        let s_pair = unpack2x16float(mv_w[row_scale_base + (sub >> 1u)]);
+        let scale = select(s_pair.x, s_pair.y, (sub & 1u) != 0u);
         let xv = mv_x[w];
         let qv = vec4<f32>(
             f32(extractBits(packed, 0u, 8u)),
@@ -625,8 +624,6 @@ fn q6_k_matvec(
     }
 
     mv_shared[lid] = acc;
-    workgroupBarrier();
-    if (lid < 64u) { mv_shared[lid] += mv_shared[lid + 64u]; }
     workgroupBarrier();
     if (lid < 32u) { mv_shared[lid] += mv_shared[lid + 32u]; }
     workgroupBarrier();
@@ -766,15 +763,17 @@ fn q4_0_matmul_batch(
     let n_blocks = mv_params.n_blocks;
     let n_words = n_blocks * 4u;
     let x_stride = n_blocks * 8u;
-    let row_scale_base = row * n_blocks;
-    let row_quant_base = mv_params.out_dim * n_blocks + row * n_words;
+    let row_scale_words = n_blocks >> 1u;
+    let row_scale_base = row * row_scale_words;
+    let row_quant_base = mv_params.out_dim * row_scale_words + row * n_words;
 
     var acc = array<f32, 8>(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
     for (var w = lid; w < n_words; w += 128u) {
         let b = w >> 2u;
         let sub = w & 3u;
         let packed = mv_w[row_quant_base + w];
-        let scale = bitcast<f32>(mv_w[row_scale_base + b]);
+        let s_pair = unpack2x16float(mv_w[row_scale_base + (b >> 1u)]);
+        let scale = select(s_pair.x, s_pair.y, (b & 1u) != 0u);
 
         let lo = vec4<f32>(
             f32((packed & 0xFu)) - 8.0,
@@ -837,8 +836,8 @@ fn q4_1_matmul_batch(
     let n_blocks = mv_params.n_blocks;
     let n_words = n_blocks * 4u;
     let x_stride = n_blocks * 8u;
-    let row_scale_base = row * n_blocks * 2u;
-    let row_quant_base = mv_params.out_dim * n_blocks * 2u + row * n_words;
+    let row_scale_base = row * n_blocks;
+    let row_quant_base = mv_params.out_dim * n_blocks + row * n_words;
 
     var acc = array<f32, 8>(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
     let ones = vec4<f32>(1.0, 1.0, 1.0, 1.0);
@@ -846,8 +845,9 @@ fn q4_1_matmul_batch(
         let b = w >> 2u;
         let sub = w & 3u;
         let packed = mv_w[row_quant_base + w];
-        let d = bitcast<f32>(mv_w[row_scale_base + b * 2u]);
-        let m = bitcast<f32>(mv_w[row_scale_base + b * 2u + 1u]);
+        let dm = unpack2x16float(mv_w[row_scale_base + b]);
+        let d = dm.x;
+        let m = dm.y;
 
         let lo = vec4<f32>(
             f32((packed & 0xFu)),
@@ -909,13 +909,16 @@ fn q6_k_matmul_batch(
     let bs = batch_pos._p0;
     let n_sub = mv_params.n_blocks;
     let n_words = n_sub * 4u;
-    let row_scale_base = row * n_sub;
-    let row_quant_base = mv_params.out_dim * n_sub + row * n_words;
+    let row_scale_words = n_sub >> 1u;
+    let row_scale_base = row * row_scale_words;
+    let row_quant_base = mv_params.out_dim * row_scale_words + row * n_words;
 
     var acc = array<f32, 8>(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
     for (var w = lid; w < n_words; w += 128u) {
+        let sub = w >> 2u;
         let packed = bitcast<i32>(mv_w[row_quant_base + w]);
-        let scale = bitcast<f32>(mv_w[row_scale_base + (w >> 2u)]);
+        let s_pair = unpack2x16float(mv_w[row_scale_base + (sub >> 1u)]);
+        let scale = select(s_pair.x, s_pair.y, (sub & 1u) != 0u);
         let qv = vec4<f32>(
             f32(extractBits(packed, 0u, 8u)),
             f32(extractBits(packed, 8u, 8u)),
@@ -1284,17 +1287,19 @@ fn q4_0_matvec_exp(
     let expert_id = exp_ids[mv_params._pad];
     let n_blocks = mv_params.n_blocks;
     let n_words = n_blocks * 4u;
-    let expert_words = mv_params.out_dim * n_blocks * 5u;
+    let row_scale_words = n_blocks >> 1u;
+    let expert_words = mv_params.out_dim * (row_scale_words + n_words);
     let exp_base = expert_id * expert_words;
-    let row_scale_base = exp_base + row * n_blocks;
-    let row_quant_base = exp_base + mv_params.out_dim * n_blocks + row * n_words;
+    let row_scale_base = exp_base + row * row_scale_words;
+    let row_quant_base = exp_base + mv_params.out_dim * row_scale_words + row * n_words;
 
     var acc: f32 = 0.0;
     for (var w = lid; w < n_words; w += 128u) {
         let b = w >> 2u;
         let sub = w & 3u;
         let packed = mv_w[row_quant_base + w];
-        let scale = bitcast<f32>(mv_w[row_scale_base + b]);
+        let s_pair = unpack2x16float(mv_w[row_scale_base + (b >> 1u)]);
+        let scale = select(s_pair.x, s_pair.y, (b & 1u) != 0u);
 
         let lo = vec4<f32>(
             f32((packed & 0xFu)) - 8.0,
@@ -1344,10 +1349,10 @@ fn q4_1_matvec_exp(
     let expert_id = exp_ids[mv_params._pad];
     let n_blocks = mv_params.n_blocks;
     let n_words = n_blocks * 4u;
-    let expert_words = mv_params.out_dim * n_blocks * 6u;
+    let expert_words = mv_params.out_dim * n_blocks * 5u;
     let exp_base = expert_id * expert_words;
-    let row_scale_base = exp_base + row * n_blocks * 2u;
-    let row_quant_base = exp_base + mv_params.out_dim * n_blocks * 2u + row * n_words;
+    let row_scale_base = exp_base + row * n_blocks;
+    let row_quant_base = exp_base + mv_params.out_dim * n_blocks + row * n_words;
 
     var acc: f32 = 0.0;
     let ones = vec4<f32>(1.0, 1.0, 1.0, 1.0);
@@ -1355,8 +1360,9 @@ fn q4_1_matvec_exp(
         let b = w >> 2u;
         let sub = w & 3u;
         let packed = mv_w[row_quant_base + w];
-        let d = bitcast<f32>(mv_w[row_scale_base + b * 2u]);
-        let m = bitcast<f32>(mv_w[row_scale_base + b * 2u + 1u]);
+        let dm = unpack2x16float(mv_w[row_scale_base + b]);
+        let d = dm.x;
+        let m = dm.y;
 
         let lo = vec4<f32>(
             f32((packed & 0xFu)),
@@ -1407,5 +1413,392 @@ fn vec_add_topk(@builtin(global_invocation_id) gid: vec3<u32>) {
         } else {
             sv_a[i] += scale * sv_b[i];
         }
+    }
+}
+
+// =============================================================================
+// v0.4 — Fused Multi-Expert MoE & Dense Gate+Up+SwiGLU Shaders
+// =============================================================================
+// Replaces 40 MoE dispatches/layer (8x gate, 8x up, 8x swiglu, 8x down, 8x add)
+// with just 2 FUSED dispatches/layer saturating all GPU SMs in parallel!
+
+@group(0) @binding(2) var<storage, read> f_w_gate: array<u32>;
+@group(0) @binding(3) var<storage, read> f_w_up: array<u32>;
+@group(0) @binding(4) var<storage, read> f_exp_ids: array<u32>;
+@group(0) @binding(5) var<storage, read_write> f_hb_out: array<f32>;
+
+var<workgroup> f_sg: array<f32, 64>;
+var<workgroup> f_su: array<f32, 64>;
+
+// Fused MoE Gate + Up + SwiGLU across all K active experts in ONE 2D dispatch:
+// Grid = (hidden_dim, top_k, 1). Reads `mv_x` ONCE for both gate & up!
+@compute @workgroup_size(64)
+fn moe_gate_up_swiglu_q4_0(
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(local_invocation_id) lid_v: vec3<u32>,
+) {
+    let row = wid.x;
+    let k_slot = wid.y;
+    let lid = lid_v.x;
+    if (row >= mv_params.out_dim) {
+        return;
+    }
+
+    let expert_id = f_exp_ids[k_slot];
+    let n_blocks = mv_params.n_blocks;
+    let n_words = n_blocks * 4u;
+    let row_scale_words = n_blocks >> 1u;
+    let expert_words = mv_params.out_dim * (row_scale_words + n_words);
+    let exp_base = expert_id * expert_words;
+    let row_scale_base = exp_base + row * row_scale_words;
+    let row_quant_base = exp_base + mv_params.out_dim * row_scale_words + row * n_words;
+
+    var acc_g: f32 = 0.0;
+    var acc_u: f32 = 0.0;
+    for (var w = lid; w < n_words; w += 64u) {
+        let b = w >> 2u;
+        let sub = w & 3u;
+        let x_lo = mv_x[b * 8u + sub];
+        let x_hi = mv_x[b * 8u + 4u + sub];
+
+        let pg = f_w_gate[row_quant_base + w];
+        let sg_pair = unpack2x16float(f_w_gate[row_scale_base + (b >> 1u)]);
+        let sg = select(sg_pair.x, sg_pair.y, (b & 1u) != 0u);
+        let lg = vec4<f32>(
+            f32((pg & 0xFu)) - 8.0,
+            f32(((pg >> 8u) & 0xFu)) - 8.0,
+            f32(((pg >> 16u) & 0xFu)) - 8.0,
+            f32(((pg >> 24u) & 0xFu)) - 8.0,
+        );
+        let hg = vec4<f32>(
+            f32(((pg >> 4u) & 0xFu)) - 8.0,
+            f32(((pg >> 12u) & 0xFu)) - 8.0,
+            f32(((pg >> 20u) & 0xFu)) - 8.0,
+            f32(((pg >> 28u) & 0xFu)) - 8.0,
+        );
+        acc_g += (dot(lg, x_lo) + dot(hg, x_hi)) * sg;
+
+        let pu = f_w_up[row_quant_base + w];
+        let su_pair = unpack2x16float(f_w_up[row_scale_base + (b >> 1u)]);
+        let su = select(su_pair.x, su_pair.y, (b & 1u) != 0u);
+        let lu = vec4<f32>(
+            f32((pu & 0xFu)) - 8.0,
+            f32(((pu >> 8u) & 0xFu)) - 8.0,
+            f32(((pu >> 16u) & 0xFu)) - 8.0,
+            f32(((pu >> 24u) & 0xFu)) - 8.0,
+        );
+        let hu = vec4<f32>(
+            f32(((pu >> 4u) & 0xFu)) - 8.0,
+            f32(((pu >> 12u) & 0xFu)) - 8.0,
+            f32(((pu >> 20u) & 0xFu)) - 8.0,
+            f32(((pu >> 28u) & 0xFu)) - 8.0,
+        );
+        acc_u += (dot(lu, x_lo) + dot(hu, x_hi)) * su;
+    }
+
+    f_sg[lid] = acc_g;
+    f_su[lid] = acc_u;
+    workgroupBarrier();
+    if (lid < 32u) { f_sg[lid] += f_sg[lid + 32u]; f_su[lid] += f_su[lid + 32u]; }
+    workgroupBarrier();
+    if (lid < 16u) { f_sg[lid] += f_sg[lid + 16u]; f_su[lid] += f_su[lid + 16u]; }
+    workgroupBarrier();
+    if (lid < 8u)  { f_sg[lid] += f_sg[lid + 8u];  f_su[lid] += f_su[lid + 8u];  }
+    workgroupBarrier();
+    if (lid < 4u)  { f_sg[lid] += f_sg[lid + 4u];  f_su[lid] += f_su[lid + 4u];  }
+    workgroupBarrier();
+    if (lid < 2u)  { f_sg[lid] += f_sg[lid + 2u];  f_su[lid] += f_su[lid + 2u];  }
+    workgroupBarrier();
+    if (lid == 0u) {
+        let g = f_sg[0] + f_sg[1];
+        let u = f_su[0] + f_su[1];
+        f_hb_out[k_slot * mv_params.out_dim + row] = (g / (1.0 + exp(-g))) * u;
+    }
+}
+
+// Fused MoE Down-Projection + Weighted Top-K Reduction + Residual Add (`x[row] += sum_k w_k * down_k(hb_k)`):
+// Grid = (dim, 1, 1). Replaces 16 dispatches (8x down + 8x vec_add_topk) with ONE dispatch!
+@group(0) @binding(5) var<storage, read> exp_weights_in: array<f32>;
+
+@compute @workgroup_size(64)
+fn moe_down_reduce_q4_0(
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(local_invocation_id) lid_v: vec3<u32>,
+) {
+    let row = wid.x;
+    let lid = lid_v.x;
+    if (row >= mv_params.out_dim) {
+        return;
+    }
+
+    let top_k = mv_params._pad;
+    let n_blocks = mv_params.n_blocks;
+    let n_words = n_blocks * 4u;
+    let x_stride = n_blocks * 8u;
+    let row_scale_words = n_blocks >> 1u;
+    let expert_words = mv_params.out_dim * (row_scale_words + n_words);
+
+    var total_acc: f32 = 0.0;
+    for (var k = 0u; k < top_k; k += 1u) {
+        let expert_id = exp_ids[k];
+        let wk = exp_weights_in[k];
+        let exp_base = expert_id * expert_words;
+        let row_scale_base = exp_base + row * row_scale_words;
+        let row_quant_base = exp_base + mv_params.out_dim * row_scale_words + row * n_words;
+        let x_base = k * x_stride;
+
+        var e_acc: f32 = 0.0;
+        for (var w = lid; w < n_words; w += 64u) {
+            let b = w >> 2u;
+            let sub = w & 3u;
+            let packed = mv_w[row_quant_base + w];
+            let s_pair = unpack2x16float(mv_w[row_scale_base + (b >> 1u)]);
+            let scale = select(s_pair.x, s_pair.y, (b & 1u) != 0u);
+            let lo = vec4<f32>(
+                f32((packed & 0xFu)) - 8.0,
+                f32(((packed >> 8u) & 0xFu)) - 8.0,
+                f32(((packed >> 16u) & 0xFu)) - 8.0,
+                f32(((packed >> 24u) & 0xFu)) - 8.0,
+            );
+            let hi = vec4<f32>(
+                f32(((packed >> 4u) & 0xFu)) - 8.0,
+                f32(((packed >> 12u) & 0xFu)) - 8.0,
+                f32(((packed >> 20u) & 0xFu)) - 8.0,
+                f32(((packed >> 28u) & 0xFu)) - 8.0,
+            );
+            e_acc += (dot(lo, mv_x[x_base + b * 8u + sub]) + dot(hi, mv_x[x_base + b * 8u + 4u + sub])) * scale;
+        }
+        total_acc += e_acc * wk;
+    }
+
+    f_sg[lid] = total_acc;
+    workgroupBarrier();
+    if (lid < 32u) { f_sg[lid] += f_sg[lid + 32u]; }
+    workgroupBarrier();
+    if (lid < 16u) { f_sg[lid] += f_sg[lid + 16u]; }
+    workgroupBarrier();
+    if (lid < 8u)  { f_sg[lid] += f_sg[lid + 8u]; }
+    workgroupBarrier();
+    if (lid < 4u)  { f_sg[lid] += f_sg[lid + 4u]; }
+    workgroupBarrier();
+    if (lid < 2u)  { f_sg[lid] += f_sg[lid + 2u]; }
+    workgroupBarrier();
+    if (lid == 0u) {
+        mv_out[row] += f_sg[0] + f_sg[1];
+    }
+}
+
+@compute @workgroup_size(64)
+fn moe_down_reduce_q4_1(
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(local_invocation_id) lid_v: vec3<u32>,
+) {
+    let row = wid.x;
+    let lid = lid_v.x;
+    if (row >= mv_params.out_dim) {
+        return;
+    }
+
+    let top_k = mv_params._pad;
+    let n_blocks = mv_params.n_blocks;
+    let n_words = n_blocks * 4u;
+    let x_stride = n_blocks * 8u;
+    let expert_words = mv_params.out_dim * n_blocks * 5u;
+    let ones = vec4<f32>(1.0, 1.0, 1.0, 1.0);
+
+    var total_acc: f32 = 0.0;
+    for (var k = 0u; k < top_k; k += 1u) {
+        let expert_id = exp_ids[k];
+        let wk = exp_weights_in[k];
+        let exp_base = expert_id * expert_words;
+        let row_scale_base = exp_base + row * n_blocks;
+        let row_quant_base = exp_base + mv_params.out_dim * n_blocks + row * n_words;
+        let x_base = k * x_stride;
+
+        var e_acc: f32 = 0.0;
+        for (var w = lid; w < n_words; w += 64u) {
+            let b = w >> 2u;
+            let sub = w & 3u;
+            let packed = mv_w[row_quant_base + w];
+            let dm = unpack2x16float(mv_w[row_scale_base + b]);
+            let lo = vec4<f32>(
+                f32((packed & 0xFu)),
+                f32(((packed >> 8u) & 0xFu)),
+                f32(((packed >> 16u) & 0xFu)),
+                f32(((packed >> 24u) & 0xFu)),
+            );
+            let hi = vec4<f32>(
+                f32(((packed >> 4u) & 0xFu)),
+                f32(((packed >> 12u) & 0xFu)),
+                f32(((packed >> 20u) & 0xFu)),
+                f32(((packed >> 28u) & 0xFu)),
+            );
+            let x_lo = mv_x[x_base + b * 8u + sub];
+            let x_hi = mv_x[x_base + b * 8u + 4u + sub];
+            e_acc += (dot(lo, x_lo) + dot(hi, x_hi)) * dm.x + (dot(ones, x_lo) + dot(ones, x_hi)) * dm.y;
+        }
+        total_acc += e_acc * wk;
+    }
+
+    f_sg[lid] = total_acc;
+    workgroupBarrier();
+    if (lid < 32u) { f_sg[lid] += f_sg[lid + 32u]; }
+    workgroupBarrier();
+    if (lid < 16u) { f_sg[lid] += f_sg[lid + 16u]; }
+    workgroupBarrier();
+    if (lid < 8u)  { f_sg[lid] += f_sg[lid + 8u]; }
+    workgroupBarrier();
+    if (lid < 4u)  { f_sg[lid] += f_sg[lid + 4u]; }
+    workgroupBarrier();
+    if (lid < 2u)  { f_sg[lid] += f_sg[lid + 2u]; }
+    workgroupBarrier();
+    if (lid == 0u) {
+        mv_out[row] += f_sg[0] + f_sg[1];
+    }
+}
+
+// Fused Dense Gate + Up + SwiGLU for Q4_1/Q4_K & Q8_0 (Llama-3.2-3B, Qwen2.5-3B, TinyLlama!)
+// Reads `mv_x` ONCE for both gate & up and eliminates the separate SwiGLU dispatch!
+@group(0) @binding(4) var<storage, read_write> dense_hb_out: array<f32>;
+
+@compute @workgroup_size(64)
+fn dense_gate_up_swiglu_q4_1(
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(local_invocation_id) lid_v: vec3<u32>,
+) {
+    let row = wid.x;
+    let lid = lid_v.x;
+    if (row >= mv_params.out_dim) {
+        return;
+    }
+
+    let n_blocks = mv_params.n_blocks;
+    let n_words = n_blocks * 4u;
+    let row_scale_base = row * n_blocks;
+    let row_quant_base = mv_params.out_dim * n_blocks + row * n_words;
+    let ones = vec4<f32>(1.0, 1.0, 1.0, 1.0);
+
+    var acc_g: f32 = 0.0;
+    var acc_u: f32 = 0.0;
+    for (var w = lid; w < n_words; w += 64u) {
+        let b = w >> 2u;
+        let sub = w & 3u;
+        let x_lo = mv_x[b * 8u + sub];
+        let x_hi = mv_x[b * 8u + 4u + sub];
+        let x_sum = dot(ones, x_lo) + dot(ones, x_hi);
+
+        let pg = f_w_gate[row_quant_base + w];
+        let dmg = unpack2x16float(f_w_gate[row_scale_base + b]);
+        let lg = vec4<f32>(
+            f32((pg & 0xFu)),
+            f32(((pg >> 8u) & 0xFu)),
+            f32(((pg >> 16u) & 0xFu)),
+            f32(((pg >> 24u) & 0xFu)),
+        );
+        let hg = vec4<f32>(
+            f32(((pg >> 4u) & 0xFu)),
+            f32(((pg >> 12u) & 0xFu)),
+            f32(((pg >> 20u) & 0xFu)),
+            f32(((pg >> 28u) & 0xFu)),
+        );
+        acc_g += (dot(lg, x_lo) + dot(hg, x_hi)) * dmg.x + x_sum * dmg.y;
+
+        let pu = f_w_up[row_quant_base + w];
+        let dmu = unpack2x16float(f_w_up[row_scale_base + b]);
+        let lu = vec4<f32>(
+            f32((pu & 0xFu)),
+            f32(((pu >> 8u) & 0xFu)),
+            f32(((pu >> 16u) & 0xFu)),
+            f32(((pu >> 24u) & 0xFu)),
+        );
+        let hu = vec4<f32>(
+            f32(((pu >> 4u) & 0xFu)),
+            f32(((pu >> 12u) & 0xFu)),
+            f32(((pu >> 20u) & 0xFu)),
+            f32(((pu >> 28u) & 0xFu)),
+        );
+        acc_u += (dot(lu, x_lo) + dot(hu, x_hi)) * dmu.x + x_sum * dmu.y;
+    }
+
+    f_sg[lid] = acc_g;
+    f_su[lid] = acc_u;
+    workgroupBarrier();
+    if (lid < 32u) { f_sg[lid] += f_sg[lid + 32u]; f_su[lid] += f_su[lid + 32u]; }
+    workgroupBarrier();
+    if (lid < 16u) { f_sg[lid] += f_sg[lid + 16u]; f_su[lid] += f_su[lid + 16u]; }
+    workgroupBarrier();
+    if (lid < 8u)  { f_sg[lid] += f_sg[lid + 8u];  f_su[lid] += f_su[lid + 8u];  }
+    workgroupBarrier();
+    if (lid < 4u)  { f_sg[lid] += f_sg[lid + 4u];  f_su[lid] += f_su[lid + 4u];  }
+    workgroupBarrier();
+    if (lid < 2u)  { f_sg[lid] += f_sg[lid + 2u];  f_su[lid] += f_su[lid + 2u];  }
+    workgroupBarrier();
+    if (lid == 0u) {
+        let g = f_sg[0] + f_sg[1];
+        let u = f_su[0] + f_su[1];
+        dense_hb_out[row] = (g / (1.0 + exp(-g))) * u;
+    }
+}
+
+@compute @workgroup_size(64)
+fn dense_gate_up_swiglu_q8_0(
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(local_invocation_id) lid_v: vec3<u32>,
+) {
+    let row = wid.x;
+    let lid = lid_v.x;
+    if (row >= mv_params.out_dim) {
+        return;
+    }
+
+    let n_blocks = mv_params.n_blocks;
+    let n_words = n_blocks * 8u;
+    let row_scale_base = row * n_blocks;
+    let row_quant_base = mv_params.out_dim * n_blocks + row * n_words;
+
+    var acc_g: f32 = 0.0;
+    var acc_u: f32 = 0.0;
+    for (var w = lid; w < n_words; w += 64u) {
+        let b = w >> 3u;
+        let xv = mv_x[w];
+
+        let pg = bitcast<i32>(f_w_gate[row_quant_base + w]);
+        let sg = bitcast<f32>(f_w_gate[row_scale_base + b]);
+        let qg = vec4<f32>(
+            f32(extractBits(pg, 0u, 8u)),
+            f32(extractBits(pg, 8u, 8u)),
+            f32(extractBits(pg, 16u, 8u)),
+            f32(extractBits(pg, 24u, 8u)),
+        );
+        acc_g += dot(qg, xv) * sg;
+
+        let pu = bitcast<i32>(f_w_up[row_quant_base + w]);
+        let su = bitcast<f32>(f_w_up[row_scale_base + b]);
+        let qu = vec4<f32>(
+            f32(extractBits(pu, 0u, 8u)),
+            f32(extractBits(pu, 8u, 8u)),
+            f32(extractBits(pu, 16u, 8u)),
+            f32(extractBits(pu, 24u, 8u)),
+        );
+        acc_u += dot(qu, xv) * su;
+    }
+
+    f_sg[lid] = acc_g;
+    f_su[lid] = acc_u;
+    workgroupBarrier();
+    if (lid < 32u) { f_sg[lid] += f_sg[lid + 32u]; f_su[lid] += f_su[lid + 32u]; }
+    workgroupBarrier();
+    if (lid < 16u) { f_sg[lid] += f_sg[lid + 16u]; f_su[lid] += f_su[lid + 16u]; }
+    workgroupBarrier();
+    if (lid < 8u)  { f_sg[lid] += f_sg[lid + 8u];  f_su[lid] += f_su[lid + 8u];  }
+    workgroupBarrier();
+    if (lid < 4u)  { f_sg[lid] += f_sg[lid + 4u];  f_su[lid] += f_su[lid + 4u];  }
+    workgroupBarrier();
+    if (lid < 2u)  { f_sg[lid] += f_sg[lid + 2u];  f_su[lid] += f_su[lid + 2u];  }
+    workgroupBarrier();
+    if (lid == 0u) {
+        let g = f_sg[0] + f_sg[1];
+        let u = f_su[0] + f_su[1];
+        dense_hb_out[row] = (g / (1.0 + exp(-g))) * u;
     }
 }

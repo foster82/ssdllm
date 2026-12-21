@@ -50,6 +50,8 @@ pub const MAX_PREFILL_BATCH: usize = 8;
 struct QuantBinding {
     bg: wgpu::BindGroup,
     bg_batch: wgpu::BindGroup,
+    w_buf: wgpu::Buffer,
+    u_mv: wgpu::Buffer,
     pipe: QuantPipe,
 }
 
@@ -74,6 +76,7 @@ struct GpuLayer {
     bg_ffn_norm_batch: wgpu::BindGroup,
     w_gate: QuantBinding,
     w_up: QuantBinding,
+    bg_fused_gu: Option<(wgpu::BindGroup, QuantPipe)>,
     w_down: QuantBinding,
 }
 
@@ -107,6 +110,8 @@ pub struct GpuEngine {
     pipe_vec_add: wgpu::ComputePipeline,
     pipe_vec_add_batch: wgpu::ComputePipeline,
     pipe_vec_bias_batch: wgpu::ComputePipeline,
+    pipe_dense_gu_q4_1: wgpu::ComputePipeline,
+    pipe_dense_gu_q8_0: wgpu::ComputePipeline,
 
     buf_x: wgpu::Buffer,
     u_pos: wgpu::Buffer,
@@ -214,6 +219,10 @@ impl GpuEngine {
         let pipe_vec_add = make_pipeline("vec_add");
         let pipe_vec_add_batch = make_pipeline("vec_add_batch");
         let pipe_vec_bias_batch = make_pipeline("vec_add_bias_batch");
+        let pipe_dense_gu_q4_1 = make_pipeline("dense_gate_up_swiglu_q4_1");
+        let pipe_dense_gu_q8_0 = make_pipeline("dense_gate_up_swiglu_q8_0");
+        let l_dense_gu_q4_1 = pipe_dense_gu_q4_1.get_bind_group_layout(0);
+        let l_dense_gu_q8_0 = pipe_dense_gu_q8_0.get_bind_group_layout(0);
 
         let dim = cfg.dim;
         let kv_dim = cfg.kv_dim();
@@ -351,7 +360,7 @@ impl GpuEngine {
             };
             let bg = make_4_bg(&device, layout, &u_mv, x_buf, &w_buf, out_buf);
             let bg_batch = make_5_bg(&device, layout_b, &u_mv, x_buf, &w_buf, out_buf, &u_pos);
-            Ok(QuantBinding { bg, bg_batch, pipe })
+            Ok(QuantBinding { bg, bg_batch, w_buf, u_mv, pipe })
         };
 
         // Keep GPU KV cache safely under ~256 MB VRAM
@@ -376,6 +385,21 @@ impl GpuEngine {
             let wo = bind_matrix(wo_b, wo_t, dim, dim, &buf_xb, &buf_xb2, &mut vram_bytes)?;
             let w_gate = bind_matrix(wg_b, wg_t, dim, hidden_dim, &buf_xb, &buf_hb, &mut vram_bytes)?;
             let w_up = bind_matrix(wu_b, wu_t, dim, hidden_dim, &buf_xb, &buf_hb2, &mut vram_bytes)?;
+            let bg_fused_gu = if w_gate.pipe == w_up.pipe {
+                match w_gate.pipe {
+                    QuantPipe::Q4_1 => Some((
+                        make_5_bg(&device, &l_dense_gu_q4_1, &w_gate.u_mv, &buf_xb, &w_gate.w_buf, &w_up.w_buf, &buf_hb),
+                        QuantPipe::Q4_1,
+                    )),
+                    QuantPipe::Q8_0 => Some((
+                        make_5_bg(&device, &l_dense_gu_q8_0, &w_gate.u_mv, &buf_xb, &w_gate.w_buf, &w_up.w_buf, &buf_hb),
+                        QuantPipe::Q8_0,
+                    )),
+                    _ => None,
+                }
+            } else {
+                None
+            };
             let w_down = bind_matrix(wd_b, wd_t, hidden_dim, dim, &buf_hb, &buf_xb, &mut vram_bytes)?;
 
             let b_k_cache = make_f32_buf("k_cache", kv_cache_elems);
@@ -479,6 +503,7 @@ impl GpuEngine {
                 bg_ffn_norm_batch: make_4_bg(&device, &norm_batch_layout, &u_norm, &buf_x, &b_fnorm, &buf_xb),
                 w_gate,
                 w_up,
+                bg_fused_gu,
                 w_down,
             });
         }
@@ -535,6 +560,8 @@ impl GpuEngine {
             pipe_vec_add,
             pipe_vec_add_batch,
             pipe_vec_bias_batch,
+            pipe_dense_gu_q4_1,
+            pipe_dense_gu_q8_0,
             buf_x,
             u_pos,
             buf_logits,
@@ -640,12 +667,22 @@ impl GpuEngine {
             pass.set_bind_group(0, &layer.bg_ffn_norm, &[]);
             pass.dispatch_workgroups(1, 1, 1);
 
-            self.dispatch_quant(pass, &layer.w_gate, self.hidden_dim);
-            self.dispatch_quant(pass, &layer.w_up, self.hidden_dim);
+            if let Some((ref bg_gu, pipe)) = layer.bg_fused_gu {
+                match pipe {
+                    QuantPipe::Q4_1 => pass.set_pipeline(&self.pipe_dense_gu_q4_1),
+                    QuantPipe::Q8_0 => pass.set_pipeline(&self.pipe_dense_gu_q8_0),
+                    _ => unreachable!(),
+                }
+                pass.set_bind_group(0, bg_gu, &[]);
+                pass.dispatch_workgroups(self.hidden_dim as u32, 1, 1);
+            } else {
+                self.dispatch_quant(pass, &layer.w_gate, self.hidden_dim);
+                self.dispatch_quant(pass, &layer.w_up, self.hidden_dim);
 
-            pass.set_pipeline(&self.pipe_swiglu);
-            pass.set_bind_group(0, &self.bg_swiglu, &[]);
-            pass.dispatch_workgroups(hid_groups, 1, 1);
+                pass.set_pipeline(&self.pipe_swiglu);
+                pass.set_bind_group(0, &self.bg_swiglu, &[]);
+                pass.dispatch_workgroups(hid_groups, 1, 1);
+            }
 
             self.dispatch_quant(pass, &layer.w_down, self.dim);
 

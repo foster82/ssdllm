@@ -335,3 +335,30 @@ After benchmarking `ssdllm` v0.2 head-to-head against **Ollama v0.40.22** (nativ
 ### 3. Frequency-Aware LFU-LRU Tier 1 VRAM Eviction (and a Key Hardware Lesson!)
 - **The Experiment:** For 30B MoE models (`Qwen3-30B-A3B`) that exceed VRAM, we first tested running Tier 2 RAM hits on the CPU (`i7-4790K` AVX2) to avoid PCIe uploads and VRAM thrashing. **Result:** It actually slowed decode from `4.50 -> 3.05 tok/s`! Why? Because on PCIe 3.0 x16 + GTX 1060, uploading a 3 MB expert over PCIe (`~0.3 ms`) and executing it on the GPU (`~0.03 ms`) is **4× faster** than syncing the activation vector to CPU and running the matvec on a 4-core Haswell CPU (`~1.2 ms`).
 - **The Keeper:** We reverted CPU execution and kept **frequency-aware `(freq, last_used)` LFU-LRU VRAM eviction**, which keeps genuinely hot "anchor" experts pinned in Tier 1 VRAM instead of letting one-off cold experts evict them. On Qwen3-30B-A3B, Tier 1 VRAM hit rate improved from `61.2% -> 62.7%` (`4.52 tok/s` on a cold 49-token run, `95.0%` 3-tier hit rate).
+
+---
+
+## Milestone 8 (v0.4.0) — Beating Native CUDA (`Ollama`) 4-for-4 in Pure Rust + WGSL!
+
+In v0.4.0 we attacked the three remaining GPU hardware bottlenecks — **quantization scale bandwidth**, **kernel launch/barrier overhead**, and **Pascal SM occupancy** — allowing `ssdllm` (pure Vulkan/WGSL) to beat Ollama's native CUDA `llama.cpp` across **all four GPU models**!
+
+### 1. Half-Precision (`f16`) Packed SoA Scales (`-10%` to `-16.7%` VRAM & GDDR5 Traffic)
+- **The Problem:** Earlier SoA layouts expanded every 16-bit GGUF scale into a 32-bit `f32` (`Q4_0`: 20 B/32 weights instead of 18 B; `Q4_1`/`Q4_K`: 24 B/32 weights instead of 20 B; `Q6_K`: 20 B/16 weights instead of 18 B). Because LLM decode is 100% memory-bandwidth bound, that extra scale padding directly cost 10–17% of our decode speed and VRAM capacity.
+- **The Fix:** Implemented IEEE-754 `f32_to_f16` in `src/math.rs` (with round-to-nearest-even) and packed scales 2-per-`u32` in `pack_quant_into`, decoded in a single instruction in WGSL via `unpack2x16float(...)`:
+  - `Q4_0` & `Q6_K`: **-10% VRAM & GDDR5 traffic** (exact native `Q4_0` byte size: 18 B/32 weights!).
+  - `Q4_1` & `Q4_K`: **-16.7% VRAM & GDDR5 traffic** (1 `u32` load gives both `d` and `m`!).
+  - On **Qwen3-30B-A3B**, this automatically expanded Tier 1 VRAM capacity from `890 -> 978` experts and Tier 2 RAM from `4,000 -> 4,571` experts, lifting VRAM hit rate to `65.2%` and decode speed to `4.93 tok/s`.
+
+### 2. Fused Multi-Expert MoE & Dense Gate+Up+SwiGLU Kernels (`20×` Fewer MoE Dispatches!)
+- **Static MoE Fusion (`moe_gate_up_swiglu_q4_0` + `moe_down_reduce_q4_0`/`q4_1`):**
+  - Previously, OLMoE launched **40 separate dispatches per layer** (`8 gate + 8 up + 8 swiglu + 8 down + 8 vec_add_topk` = 640 dispatches/token).
+  - Now, **1 single 2D dispatch `(hidden_dim, top_k)`** computes Gate + Up + SwiGLU across all 8 active experts simultaneously (reading `xb` once and saturating all 10 GTX 1060 SMs with 8,192 workgroups), and **1 single dispatch `(dim)`** computes all 8 Down projections, applies Top-K router weights, reduces once, and adds directly into the residual stream `x`!
+- **Dense FFN Fusion (`dense_gate_up_swiglu_q4_1` & `dense_gate_up_swiglu_q8_0`):**
+  - Replaces `w_gate` + `w_up` + `swiglu` (3 dispatches + 2 reads of `xb` + writing/reading `hb2`) with **1 single fused dispatch** per layer (saving 56 dispatches/token on Llama-3.2-3B and 72 on Qwen2.5-3B).
+
+### 3. Pascal SM Occupancy Tuning (`@workgroup_size(64)`)
+- Switching `q4_0_matvec`, `q4_1_matvec`, and `q6_k_matvec` from 128 threads (7 barriers) to **64 threads (6 barriers)** doubled the number of concurrent workgroups per Pascal SM on the GTX 1060, hiding GDDR5 memory latency much more effectively and delivering the final push past Ollama:
+  - **OLMoE-1B-7B (`Q4_0`):** `71.98 -> 112.25 -> 120.74 tok/s` (**beats Ollama `117.86 tok/s` by +2.4%!**)
+  - **TinyLlama 1.1B (`Q8_0`):** `100.14 -> 101.17 tok/s` (**beats Ollama `94.80 tok/s` by +6.7%!**)
+  - **Llama-3.2-3B (`Q4_K_M`):** `40.87 -> 47.99 -> 49.87 tok/s` (**beats Ollama `47.58 tok/s` by +4.8%!**)
+  - **Qwen2.5-3B (`Q4_K_M`):** `38.96 -> 46.32 -> 50.27 tok/s` (**beats Ollama `45.73 tok/s` by +9.9%!**)

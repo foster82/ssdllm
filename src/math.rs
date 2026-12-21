@@ -41,6 +41,55 @@ pub fn f16_to_f32(bits: u16) -> f32 {
     }
 }
 
+/// Converts an IEEE-754 `f32` to `f16` (`u16` bits) with round-to-nearest-even.
+/// Used to pack GPU SoA quantization scales 2-per-`u32` (decoded in WGSL via `unpack2x16float`),
+/// cutting VRAM & GDDR5 bandwidth by 10% (`Q4_0`/`Q6_K`) to 16.7% (`Q4_1`/`Q4_K`).
+#[inline(always)]
+pub fn f32_to_f16(v: f32) -> u16 {
+    let bits = v.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xFF) as i32;
+    let frac = bits & 0x007F_FFFF;
+
+    if exp == 255 {
+        // Inf or NaN
+        return sign | 0x7C00 | if frac != 0 { ((frac >> 13) as u16).max(1) } else { 0 };
+    }
+
+    let unbiased = exp - 127;
+    if unbiased > 15 {
+        // Overflow -> Inf
+        return sign | 0x7C00;
+    }
+    if unbiased < -24 {
+        // Underflow -> +/- 0
+        return sign;
+    }
+    if unbiased < -14 {
+        // Subnormal f16
+        let mant = frac | 0x0080_0000;
+        let shift = (-14 - unbiased + 13) as u32;
+        let half = 1u32 << (shift - 1);
+        let rounded = (mant + half - 1 + ((mant >> shift) & 1)) >> shift;
+        return sign | (rounded as u16);
+    }
+
+    // Normal f16 with round-to-nearest-even
+    let f16_exp = ((unbiased + 15) as u32) << 10;
+    let round_bit = (frac >> 12) & 1;
+    let sticky = (frac & 0xFFF) != 0;
+    let mut f16_frac = frac >> 13;
+    if round_bit != 0 && (sticky || (f16_frac & 1) != 0) {
+        f16_frac += 1;
+    }
+    let combined = f16_exp + f16_frac;
+    if combined >= 0x7C00 {
+        sign | 0x7C00
+    } else {
+        sign | (combined as u16)
+    }
+}
+
 /// Root Mean Square Layer Normalization (RMSNorm).
 ///
 /// Used before every Attention and Feed-Forward block in Llama models.
@@ -539,5 +588,14 @@ mod tests {
         let expected: f32 = deq.iter().zip(x.iter()).map(|(a, b)| a * b).sum();
         let actual = dot_q4_k(&block, &x);
         assert!((actual - expected).abs() < 1e-3);
+    }
+
+    #[test]
+    fn test_f32_to_f16_roundtrip() {
+        for &v in &[0.0f32, -0.0, 1.0, -1.0, 0.5, -2.25, 0.00012207031, 65504.0, -0.00390625] {
+            let h = f32_to_f16(v);
+            let back = f16_to_f32(h);
+            assert!((back - v).abs() <= v.abs() * 1e-3 + 1e-7, "v={v} h={h:#06x} back={back}");
+        }
     }
 }

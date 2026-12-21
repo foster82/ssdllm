@@ -25,21 +25,21 @@ Tier 3 (NVMe SSD, Direct I/O `FILE_FLAG_NO_BUFFERING`)
 
 ### Head-to-Head vs. Ollama v0.40.22 (Native CUDA `llama.cpp`, Exact Same GGUF Files)
 
-| Model | `ssdllm` v0.3 (Vulkan/WGSL) | Ollama (CUDA `llama.cpp`) | Notes |
+| Model | `ssdllm` v0.4 (Vulkan/WGSL) | Ollama (CUDA `llama.cpp`) | Result |
 |---|---:|---:|---|
-| **TinyLlama 1.1B (`Q8_0`)** | **100.14 tok/s** (Prefill: **79.2 tok/s**) | 94.80 tok/s | **`ssdllm` beats Ollama by +5.6%!** |
-| **OLMoE-1B-7B (`Q4_0`, 7B MoE)** | **71.98 tok/s** (`STATIC 1-SUBMIT!`) | 117.86 tok/s | **2.79× faster than v0.2** (`25.8 -> 72.0 tok/s`), auto-detected! |
-| **Llama-3.2-3B (`Q4_K_M`)** | **37.21–40.87 tok/s** (Prefill: **33.7 tok/s**) | 47.58 tok/s | **78–86%** of native CUDA; **+88%** faster prefill in v0.3 |
-| **Qwen2.5-3B (`Q4_K_M`)** | **34.02–38.96 tok/s** (Prefill: **31.3 tok/s**) | 45.73 tok/s | **74–85%** of native CUDA; **+70%** faster prefill in v0.3 |
-| **Qwen3-30B-A3B (`Q4_0`, 30B MoE, 17.63 GB)** | **4.52–5.0 tok/s** (3-Tier VRAM+RAM+NVMe) | 10.65 tok/s (Full RAM) | Fits in **4.06 GB VRAM + 12 GB RAM + Direct NVMe** (`95.0%` hit rate) |
+| **OLMoE-1B-7B (`Q4_0`, 7B MoE)** | **120.74 tok/s** (`4.15 GB` VRAM, Fused 1-Submit!) | 117.86 tok/s | **`ssdllm` wins (+2.4%)!** (`4.69×` vs v0.2) |
+| **TinyLlama 1.1B (`Q8_0`)** | **101.17 tok/s** (`111.2 GB/s`) | 94.80 tok/s | **`ssdllm` wins (+6.7%)!** |
+| **Qwen2.5-3B (`Q4_K_M`)** | **50.27 tok/s** (`96.7 GB/s`, `2.44 GB` VRAM) | 45.73 tok/s | **`ssdllm` wins (+9.9%)!** |
+| **Llama-3.2-3B (`Q4_K_M`)** | **49.87 tok/s** (`100.3 GB/s`, `2.67 GB` VRAM) | 47.58 tok/s | **`ssdllm` wins (+4.8%)!** |
+| **Qwen3-30B-A3B (`Q4_0`, 30B MoE, 17.63 GB)** | **4.93 tok/s** (3-Tier VRAM+RAM+Direct NVMe) | 10.65 tok/s (Full RAM) | **3.86 GB VRAM + 12 GB RAM + NVMe** (`65.2%` VRAM / `94.9%` 3-tier hit) |
 
 ### Additional Modes & Stress Tests
 
 | Model & Mode | VRAM | Weight/Expert RAM | Decode Speed | Effective BW |
 |---|---:|---:|---:|---:|
-| **OLMoE 7B — Auto Static 1-Submit GPU Top-K (`Q4_0`)** | **4.60 GB** | ~0 MB | **71.98 tok/s** | **50.31 GB/s** |
+| **OLMoE 7B — Auto Static Fused 1-Submit GPU Top-K (`Q4_0`)** | **4.15 GB** | ~0 MB | **120.74 tok/s** | **84.39 GB/s** |
 | **OLMoE 7B — 3-Tier + Async 1-Read `.ssdexp` Direct NVMe (`512 MB VRAM`)** | **0.98 GB** | 2,048 MB | **3.19 tok/s** | 68.4% hit rate |
-| **Qwen3-30B-A3B (30B!) — 3-Tier GTX 1060 + LFU-LRU + Direct NVMe** | **4.06 GB** | 12,000 MB | **4.52 tok/s** | 95.0% hit rate |
+| **Qwen3-30B-A3B (30B!) — 3-Tier GTX 1060 + LFU-LRU + Direct NVMe** | **3.86 GB** | 12,000 MB | **4.93 tok/s** | 94.9% hit rate |
 | Qwen3-30B-A3B (30B!) — CPU Full RAM (`--mode mmap`) | 0 GB | 17,630 MB | 1.68 tok/s | 3.15 GB/s |
 | Mistral-7B-v0.3 (`Q4_K_M`, 4.37 GB) — 24 GPU + 8 RAM | 4.51 GB | ~1,100 MB | 1.67 tok/s | 7.19 GB/s |
 | TinyLlama 1.1B (`Q8_0`) — Pure-Rust CPU (`--mode mmap`, AVX2) | 0 MB | 1,171 MB | 8.81 tok/s | 9.68 GB/s |
@@ -57,7 +57,7 @@ cargo test
 # 1. Full GTX 1060 GPU inference (~100 tok/s on TinyLlama 1.1B, batched prefill!)
 .\target\release\ssdllm.exe models\tinyllama-1.1b-chat-v1.0.Q8_0.gguf --gpu-layers 22 -n 128
 
-# 2. Auto Static 1-Submit GPU Top-K MoE (~72 tok/s on OLMoE 7B, zero extra flags!)
+# 2. Auto Static Fused 1-Submit GPU Top-K MoE (~120 tok/s on OLMoE 7B, zero extra flags!)
 .\target\release\ssdllm.exe models\OLMoE-1B-7B-0924-Instruct-Q4_0.gguf --gpu-layers 16 -n 64
 
 # 3. 3-Tier GPU + RAM + Direct NVMe MoE (Qwen3-30B-A3B 17.6 GB on a 6 GB GPU!)

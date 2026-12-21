@@ -26,7 +26,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
-const MAGIC: &[u8; 8] = b"SSDEXP01";
+const MAGIC: &[u8; 8] = b"SSDEXP02";
 
 #[derive(Debug, Clone)]
 #[allow(dead_code)]

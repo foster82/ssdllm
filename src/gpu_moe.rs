@@ -19,7 +19,7 @@
 //! ```
 
 use crate::gguf::{GgmlType, GgufFile};
-use crate::math::f16_to_f32;
+use crate::math::{f16_to_f32, f32_to_f16};
 use crate::model::LlamaModel;
 use crate::moe::{select_top_k_experts, CachePolicy, CachedExpert, ExpertCache, ExpertKey, MoeStats};
 use crate::pack::AsyncPackedExpertLoader;
@@ -70,9 +70,11 @@ struct RamSoaExpert {
 }
 
 struct StaticMoeLayer {
-    bg_gate: Vec<wgpu::BindGroup>, // [n_experts_used] — each bound to k_idx 0..K
+    bg_gate: Vec<wgpu::BindGroup>, // fallback if gate/up aren't both Q4_0
     bg_up: Vec<wgpu::BindGroup>,
     bg_down: Vec<wgpu::BindGroup>,
+    bg_fused_gate_up: Option<wgpu::BindGroup>, // v0.4: 1 dispatch for all K experts gate+up+swiglu!
+    bg_fused_down: wgpu::BindGroup,            // v0.4: 1 dispatch for all K experts down+reduce+residual!
     down_dtype: GgmlType,
 }
 
@@ -107,6 +109,9 @@ pub struct GpuMoeEngine {
     pipe_vec_add_scaled: wgpu::ComputePipeline,
     pipe_moe_topk: wgpu::ComputePipeline,
     pipe_vec_add_topk: wgpu::ComputePipeline,
+    pipe_moe_gate_up_q4_0: wgpu::ComputePipeline,
+    pipe_moe_down_q4_0: wgpu::ComputePipeline,
+    pipe_moe_down_q4_1: wgpu::ComputePipeline,
 
     buf_x: wgpu::Buffer,
     u_pos: wgpu::Buffer,
@@ -239,6 +244,9 @@ impl GpuMoeEngine {
         let pipe_vec_add_scaled = make_pipe("vec_add_scaled");
         let pipe_moe_topk = make_pipe("moe_topk_select");
         let pipe_vec_add_topk = make_pipe("vec_add_topk");
+        let pipe_moe_gate_up_q4_0 = make_pipe("moe_gate_up_swiglu_q4_0");
+        let pipe_moe_down_q4_0 = make_pipe("moe_down_reduce_q4_0");
+        let pipe_moe_down_q4_1 = make_pipe("moe_down_reduce_q4_1");
 
         let rw = wgpu::BufferUsages::STORAGE
             | wgpu::BufferUsages::COPY_SRC
@@ -587,11 +595,23 @@ impl GpuMoeEngine {
         if is_static_full_vram {
             let l_q4_0_exp = pipe_q4_0_exp.get_bind_group_layout(0);
             let l_q4_1_exp = pipe_q4_1_exp.get_bind_group_layout(0);
+            let l_fused_gu_q4_0 = pipe_moe_gate_up_q4_0.get_bind_group_layout(0);
+            let l_fused_down_q4_0 = pipe_moe_down_q4_0.get_bind_group_layout(0);
+            let l_fused_down_q4_1 = pipe_moe_down_q4_1.get_bind_group_layout(0);
             let exp_layout_for = |dt: GgmlType| match dt {
                 GgmlType::Q4_0 => &l_q4_0_exp,
                 GgmlType::Q4_1 => &l_q4_1_exp,
                 other => panic!("Unsupported static GPU MoE dtype: {:?}", other),
             };
+            let buf_hb_all = make_f32_buf("hb_all", n_experts_used * hidden_dim);
+            let u_fused_gu = make_u32_uniform(
+                &device,
+                &[dim as u32, hidden_dim as u32, (dim / 32) as u32, n_experts_used as u32],
+            );
+            let u_fused_down = make_u32_uniform(
+                &device,
+                &[hidden_dim as u32, dim as u32, (hidden_dim / 32) as u32, n_experts_used as u32],
+            );
             let mut u_gate_k = Vec::with_capacity(n_experts_used);
             let mut u_down_k = Vec::with_capacity(n_experts_used);
             for k_idx in 0..n_experts_used {
@@ -629,18 +649,52 @@ impl GpuMoeEngine {
                 let (b_u, dt_u) = upload_all_exps("ffn_up_exps.weight", &mut cache_vram_bytes)?;
                 let (b_d, dt_d) = upload_all_exps("ffn_down_exps.weight", &mut cache_vram_bytes)?;
 
+                let bg_fused_gate_up = if dt_g == GgmlType::Q4_0 && dt_u == GgmlType::Q4_0 {
+                    Some(make_6_bg(
+                        &device,
+                        &l_fused_gu_q4_0,
+                        &u_fused_gu,
+                        &buf_xb,
+                        &b_g,
+                        &b_u,
+                        &buf_topk_ids,
+                        &buf_hb_all,
+                    ))
+                } else {
+                    None
+                };
+                let down_fused_layout = match dt_d {
+                    GgmlType::Q4_0 => &l_fused_down_q4_0,
+                    GgmlType::Q4_1 => &l_fused_down_q4_1,
+                    other => panic!("Unsupported static down dtype: {:?}", other),
+                };
+                let bg_fused_down = make_6_bg(
+                    &device,
+                    down_fused_layout,
+                    &u_fused_down,
+                    &buf_hb_all,
+                    &b_d,
+                    &buf_x,
+                    &buf_topk_ids,
+                    &buf_topk_weights,
+                );
+
                 let mut bg_gate = Vec::with_capacity(n_experts_used);
                 let mut bg_up = Vec::with_capacity(n_experts_used);
                 let mut bg_down = Vec::with_capacity(n_experts_used);
-                for k_idx in 0..n_experts_used {
-                    bg_gate.push(make_5_bg(&device, exp_layout_for(dt_g), &u_gate_k[k_idx], &buf_xb, &b_g, &buf_hb, &buf_topk_ids));
-                    bg_up.push(make_5_bg(&device, exp_layout_for(dt_u), &u_gate_k[k_idx], &buf_xb, &b_u, &buf_hb2, &buf_topk_ids));
-                    bg_down.push(make_5_bg(&device, exp_layout_for(dt_d), &u_down_k[k_idx], &buf_hb, &b_d, &buf_exp_out, &buf_topk_ids));
+                if bg_fused_gate_up.is_none() {
+                    for k_idx in 0..n_experts_used {
+                        bg_gate.push(make_5_bg(&device, exp_layout_for(dt_g), &u_gate_k[k_idx], &buf_xb, &b_g, &buf_hb, &buf_topk_ids));
+                        bg_up.push(make_5_bg(&device, exp_layout_for(dt_u), &u_gate_k[k_idx], &buf_xb, &b_u, &buf_hb2, &buf_topk_ids));
+                        bg_down.push(make_5_bg(&device, exp_layout_for(dt_d), &u_down_k[k_idx], &buf_hb, &b_d, &buf_exp_out, &buf_topk_ids));
+                    }
                 }
                 static_layers.push(StaticMoeLayer {
                     bg_gate,
                     bg_up,
                     bg_down,
+                    bg_fused_gate_up,
+                    bg_fused_down,
                     down_dtype: dt_d,
                 });
             }
@@ -725,6 +779,9 @@ impl GpuMoeEngine {
             pipe_vec_add_scaled,
             pipe_moe_topk,
             pipe_vec_add_topk,
+            pipe_moe_gate_up_q4_0,
+            pipe_moe_down_q4_0,
+            pipe_moe_down_q4_1,
             buf_x,
             u_pos,
             buf_router_out,
@@ -866,38 +923,52 @@ impl GpuMoeEngine {
                     pass.set_bind_group(0, &self.bg_moe_topk, &[]);
                     pass.dispatch_workgroups(1, 1, 1);
 
-                    // Dispatch all K active experts directly via GPU-indexed buffers!
+                    // Dispatch ALL K active experts in just 2 FUSED GPU dispatches (20x fewer dispatches!)
                     let sl = &self.static_layers[l];
-                    let exp_pipe = |dt: GgmlType| match dt {
-                        GgmlType::Q4_0 => &self.pipe_q4_0_exp,
-                        GgmlType::Q4_1 => &self.pipe_q4_1_exp,
-                        other => panic!("Unsupported static expert dtype: {:?}", other),
-                    };
-                    for k_idx in 0..self.n_experts_used {
-                        pass.set_pipeline(exp_pipe(self.gate_dtype));
-                        pass.set_bind_group(0, &sl.bg_gate[k_idx], &[]);
-                        pass.dispatch_workgroups(self.hidden_dim as u32, 1, 1);
+                    if let Some(ref bg_gu) = sl.bg_fused_gate_up {
+                        pass.set_pipeline(&self.pipe_moe_gate_up_q4_0);
+                        pass.set_bind_group(0, bg_gu, &[]);
+                        pass.dispatch_workgroups(self.hidden_dim as u32, self.n_experts_used as u32, 1);
 
-                        pass.set_pipeline(exp_pipe(self.up_dtype));
-                        pass.set_bind_group(0, &sl.bg_up[k_idx], &[]);
-                        pass.dispatch_workgroups(self.hidden_dim as u32, 1, 1);
-
-                        pass.set_pipeline(&self.pipe_swiglu);
-                        pass.set_bind_group(0, &self.bg_swiglu, &[]);
-                        pass.dispatch_workgroups(hid_groups, 1, 1);
-
-                        pass.set_pipeline(exp_pipe(sl.down_dtype));
-                        pass.set_bind_group(0, &sl.bg_down[k_idx], &[]);
+                        match sl.down_dtype {
+                            GgmlType::Q4_0 => pass.set_pipeline(&self.pipe_moe_down_q4_0),
+                            GgmlType::Q4_1 => pass.set_pipeline(&self.pipe_moe_down_q4_1),
+                            other => panic!("Unsupported static down dtype: {:?}", other),
+                        }
+                        pass.set_bind_group(0, &sl.bg_fused_down, &[]);
                         pass.dispatch_workgroups(self.dim as u32, 1, 1);
+                    } else {
+                        let exp_pipe = |dt: GgmlType| match dt {
+                            GgmlType::Q4_0 => &self.pipe_q4_0_exp,
+                            GgmlType::Q4_1 => &self.pipe_q4_1_exp,
+                            other => panic!("Unsupported static expert dtype: {:?}", other),
+                        };
+                        for k_idx in 0..self.n_experts_used {
+                            pass.set_pipeline(exp_pipe(self.gate_dtype));
+                            pass.set_bind_group(0, &sl.bg_gate[k_idx], &[]);
+                            pass.dispatch_workgroups(self.hidden_dim as u32, 1, 1);
 
-                        pass.set_pipeline(&self.pipe_vec_add_topk);
-                        pass.set_bind_group(0, &self.bg_scales_topk[k_idx], &[]);
+                            pass.set_pipeline(exp_pipe(self.up_dtype));
+                            pass.set_bind_group(0, &sl.bg_up[k_idx], &[]);
+                            pass.dispatch_workgroups(self.hidden_dim as u32, 1, 1);
+
+                            pass.set_pipeline(&self.pipe_swiglu);
+                            pass.set_bind_group(0, &self.bg_swiglu, &[]);
+                            pass.dispatch_workgroups(hid_groups, 1, 1);
+
+                            pass.set_pipeline(exp_pipe(sl.down_dtype));
+                            pass.set_bind_group(0, &sl.bg_down[k_idx], &[]);
+                            pass.dispatch_workgroups(self.dim as u32, 1, 1);
+
+                            pass.set_pipeline(&self.pipe_vec_add_topk);
+                            pass.set_bind_group(0, &self.bg_scales_topk[k_idx], &[]);
+                            pass.dispatch_workgroups(dim_groups, 1, 1);
+                        }
+
+                        pass.set_pipeline(&self.pipe_vec_add);
+                        pass.set_bind_group(0, &self.bg_add_xb2, &[]);
                         pass.dispatch_workgroups(dim_groups, 1, 1);
                     }
-
-                    pass.set_pipeline(&self.pipe_vec_add);
-                    pass.set_bind_group(0, &self.bg_add_xb2, &[]);
-                    pass.dispatch_workgroups(dim_groups, 1, 1);
                 }
 
                 if need_logits && self.has_gpu_output_head {
@@ -1336,65 +1407,19 @@ impl GpuMoeEngine {
     }
 }
 
-/// Losslessly unpacks a GGML `Q6_K` matrix into 16-element SoA sub-blocks:
-///   - Region 1: `f32` scales (`d * sc[s]`) — 1 float per 16 weights
-///   - Region 2: `u32` packed signed `i8` quants (`-32..31`, 4 per word)
+/// Packs a GGUF Q6_K matrix into coalesced GPU SoA layout (`f16` scales packed 2 per `u32`).
 fn upload_q6_k_soa(device: &wgpu::Device, raw: &[u8], vram_bytes: &mut usize) -> wgpu::Buffer {
-    let n_super = raw.len() / 210;
-    let n_sub = n_super * 16;
-    let n_words = n_super * 64;
-    let mut packed: Vec<u32> = Vec::with_capacity(n_sub + n_words);
-
-    // Region 1: all 16 sub-block scales per 256-weight super-block
-    for block in raw.chunks_exact(210) {
-        let sc_all = &block[192..208];
-        let d = f16_to_f32(u16::from_le_bytes([block[208], block[209]]));
-        for &s in sc_all {
-            packed.push((d * (s as i8 as f32)).to_bits());
-        }
-    }
-
-    // Region 2: all 256 signed i8 quants per super-block, packed 4 per u32
-    let mut q256 = [0u8; 256];
-    for block in raw.chunks_exact(210) {
-        let ql_all = &block[0..128];
-        let qh_all = &block[128..192];
-        for half in 0..2 {
-            let ql = &ql_all[half * 64..(half + 1) * 64];
-            let qh = &qh_all[half * 32..(half + 1) * 32];
-            let dst = &mut q256[half * 128..(half + 1) * 128];
-            for l in 0..32 {
-                let q1 = (((ql[l] & 0x0F) | (((qh[l] >> 0) & 3) << 4)) as i32 - 32) as i8 as u8;
-                let q2 = (((ql[l + 32] & 0x0F) | (((qh[l] >> 2) & 3) << 4)) as i32 - 32) as i8 as u8;
-                let q3 = (((ql[l] >> 4) | (((qh[l] >> 4) & 3) << 4)) as i32 - 32) as i8 as u8;
-                let q4 = (((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4)) as i32 - 32) as i8 as u8;
-                dst[l] = q1;
-                dst[l + 32] = q2;
-                dst[l + 64] = q3;
-                dst[l + 96] = q4;
-            }
-        }
-        for chunk in q256.chunks_exact(4) {
-            packed.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
-        }
-    }
-
-    let bytes = u32_as_bytes(&packed);
-    *vram_bytes += bytes.len();
-    device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("q6_k_soa"),
-        contents: bytes,
-        usage: wgpu::BufferUsages::STORAGE,
-    })
+    upload_quant_matrix(device, raw, GgmlType::Q6_K, vram_bytes).expect("Q6_K upload failed")
 }
 
 pub fn soa_packed_bytes(n_elems: usize, dtype: GgmlType) -> usize {
     let n_blocks = n_elems / 32;
     match dtype {
-        GgmlType::Q4_0 => n_blocks * 5 * 4,
-        GgmlType::Q4_1 | GgmlType::Q4_K => n_blocks * 6 * 4, // Q4_K unpacks losslessly into Q4_1 SoA!
+        // v0.4: f16 scales packed 2-per-u32 (matches native Q4_0/Q4_1 byte sizes!)
+        GgmlType::Q4_0 => n_blocks * 18,
+        GgmlType::Q4_1 | GgmlType::Q4_K => n_blocks * 20, // Q4_K unpacks into Q4_1 SoA with f16 (d, m)
         GgmlType::Q8_0 => n_blocks * 9 * 4,
-        GgmlType::Q6_K => (n_elems / 16) * 5 * 4,
+        GgmlType::Q6_K => (n_elems / 16) * 18,
         other => panic!("Unsupported SoA dtype: {:?}", other),
     }
 }
@@ -1403,12 +1428,16 @@ pub fn pack_quant_into(raw: &[u8], dtype: GgmlType, out: &mut Vec<u32>) {
     out.clear();
     match dtype {
         GgmlType::Q4_0 => {
+            // Region 1: f16 scales packed 2-per-u32 (exact native 18 bytes / 32 weights!)
             let n_blocks = raw.len() / 18;
-            out.reserve(n_blocks * 5);
-            for block in raw.chunks_exact(18) {
-                let d = f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
-                out.push(d.to_bits());
+            debug_assert_eq!(n_blocks % 2, 0, "Q4_0 n_blocks must be even");
+            out.reserve((n_blocks / 2) + n_blocks * 4);
+            for pair in raw.chunks_exact(36) {
+                let d0 = u16::from_le_bytes([pair[0], pair[1]]) as u32;
+                let d1 = u16::from_le_bytes([pair[18], pair[19]]) as u32;
+                out.push(d0 | (d1 << 16));
             }
+            // Region 2: packed 4-bit nibbles (4 u32s per 32-weight block)
             for block in raw.chunks_exact(18) {
                 let qs = &block[2..18];
                 for j in 0..4 {
@@ -1422,13 +1451,11 @@ pub fn pack_quant_into(raw: &[u8], dtype: GgmlType, out: &mut Vec<u32>) {
             }
         }
         GgmlType::Q4_1 => {
+            // Region 1: (d_f16, m_f16) packed in 1 u32 per block (exact native 20 bytes / 32 weights!)
             let n_blocks = raw.len() / 20;
-            out.reserve(n_blocks * 6);
+            out.reserve(n_blocks * 5);
             for block in raw.chunks_exact(20) {
-                let d = f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
-                let m = f16_to_f32(u16::from_le_bytes([block[2], block[3]]));
-                out.push(d.to_bits());
-                out.push(m.to_bits());
+                out.push(u32::from_le_bytes([block[0], block[1], block[2], block[3]]));
             }
             for block in raw.chunks_exact(20) {
                 let qs = &block[4..20];
@@ -1462,20 +1489,20 @@ pub fn pack_quant_into(raw: &[u8], dtype: GgmlType, out: &mut Vec<u32>) {
             }
         }
         GgmlType::Q4_K => {
-            // Losslessly unpacks each 256-weight Q4_K super-block (144 bytes) into
-            // 8 standard 32-weight Q4_1 SoA sub-blocks `(d_s, -min_s)` + 4 u32 nibbles!
+            // Unpacks each 256-weight Q4_K super-block (144 bytes) into 8 Q4_1 SoA sub-blocks
+            // with f16 (d_s, -min_s) packed into 1 u32 -> 20 bytes/32 weights (-16.7% VRAM & BW!).
             let n_super = raw.len() / 144;
             let n_blocks = n_super * 8;
-            out.reserve(n_blocks * 6);
-            // Region 1: all (d_s, m_s) f32 pairs (8 sub-blocks per super-block)
+            out.reserve(n_blocks * 5);
             for block in raw.chunks_exact(144) {
                 let d = f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
                 let dmin = f16_to_f32(u16::from_le_bytes([block[2], block[3]]));
                 let scales = &block[4..16];
                 for s in 0..8 {
                     let (sc, m) = get_scale_min_k4_u8(s, scales);
-                    out.push((d * (sc as f32)).to_bits());
-                    out.push((-dmin * (m as f32)).to_bits());
+                    let d_h = f32_to_f16(d * (sc as f32)) as u32;
+                    let m_h = f32_to_f16(-dmin * (m as f32)) as u32;
+                    out.push(d_h | (m_h << 16));
                 }
             }
             // Region 2: packed 4-bit nibbles in Q4_1 order (low=0..16, high=16..32)
@@ -1483,9 +1510,7 @@ pub fn pack_quant_into(raw: &[u8], dtype: GgmlType, out: &mut Vec<u32>) {
                 let qs = &block[16..144];
                 for j in 0..4 {
                     let q = &qs[j * 32..(j + 1) * 32];
-                    // Sub-block 2*j uses low nibbles of q[0..32]
                     let mut b_lo = [0u8; 16];
-                    // Sub-block 2*j+1 uses high nibbles of q[0..32]
                     let mut b_hi = [0u8; 16];
                     for l in 0..16 {
                         b_lo[l] = (q[l] & 0x0F) | ((q[l + 16] & 0x0F) << 4);
@@ -1511,13 +1536,16 @@ pub fn pack_quant_into(raw: &[u8], dtype: GgmlType, out: &mut Vec<u32>) {
             }
         }
         GgmlType::Q6_K => {
+            // Region 1: 16 f16 scales per super-block packed 2-per-u32 (8 u32s/super-block, -10% VRAM & BW!)
             let n_super = raw.len() / 210;
-            out.reserve(n_super * (16 + 64));
+            out.reserve(n_super * (8 + 64));
             for block in raw.chunks_exact(210) {
                 let sc_all = &block[192..208];
                 let d = f16_to_f32(u16::from_le_bytes([block[208], block[209]]));
-                for &s in sc_all {
-                    out.push((d * (s as i8 as f32)).to_bits());
+                for pair in sc_all.chunks_exact(2) {
+                    let s0 = f32_to_f16(d * (pair[0] as i8 as f32)) as u32;
+                    let s1 = f32_to_f16(d * (pair[1] as i8 as f32)) as u32;
+                    out.push(s0 | (s1 << 16));
                 }
             }
             let mut q256 = [0u8; 256];
@@ -1658,6 +1686,30 @@ fn make_5_bg(
             wgpu::BindGroupEntry { binding: 2, resource: b2.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 3, resource: b3.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 4, resource: b4.as_entire_binding() },
+        ],
+    })
+}
+
+fn make_6_bg(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    b0: &wgpu::Buffer,
+    b1: &wgpu::Buffer,
+    b2: &wgpu::Buffer,
+    b3: &wgpu::Buffer,
+    b4: &wgpu::Buffer,
+    b5: &wgpu::Buffer,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: None,
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry { binding: 0, resource: b0.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 1, resource: b1.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 2, resource: b2.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 3, resource: b3.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 4, resource: b4.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 5, resource: b5.as_entire_binding() },
         ],
     })
 }
